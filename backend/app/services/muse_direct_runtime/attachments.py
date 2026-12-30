@@ -4,7 +4,7 @@ import mimetypes
 import re
 
 from app.core.config import settings
-from app.models import Agent, Message
+from app.models import Agent
 from app.services import media_service, muse_direct_client
 from app.services.muse_direct import vm_media_ops
 from app.services.muse_direct_runtime.state import logger
@@ -178,12 +178,13 @@ def _trigger_file_id(item: dict) -> str:
     return url[len("/api/media/"):].split("?", 1)[0].split("/", 1)[0]
 
 
-def _stage_trigger_attachments(agent: Agent, trigger: Message | None) -> str:
-    """Upload human or teammate-agent attachments into the target VM workspace."""
-    if trigger is None:
-        return ""
-    rows = (trigger.meta or {}).get("attachments") or []
-    inbox = str(getattr(trigger, "sender_type", "human")) == "agent"
+def _stage_trigger_attachments(agent: Agent, rows: list, inbox: bool) -> str:
+    """Upload human or teammate-agent attachments into the target VM workspace.
+
+    ``rows`` and ``inbox`` are extracted from the trigger message by the caller
+    while it still holds a session, so this network-upload helper can run with
+    no database session open (see process_run in muse_direct_runtime.runs).
+    """
     lines: list[str] = []
     for item in rows[:6]:
         if not isinstance(item, dict):

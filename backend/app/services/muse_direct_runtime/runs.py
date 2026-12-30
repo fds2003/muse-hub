@@ -242,54 +242,102 @@ async def _fail_run(db, run_id: int, agent_id: int, detail: str, auth_failed: bo
         notification_service.notify_webhook("auth_expired", f"@{agent.handle} 登录已失效", safe_detail)
     await bridge_service.broadcast_agent_status(db, agent)
 
-async def process_run(run_id: int, agent_id: int) -> None:
-    """Process one direct run end to end without blocking the event loop."""
+async def _fail_run_fresh(run_id: int, agent_id: int, detail: str, auth_failed: bool = False) -> None:
+    """Fail a run from a fresh session when the failing stage has no open session."""
+    with SessionLocal() as db:
+        await _fail_run(db, run_id, agent_id, detail, auth_failed)
+
+
+async def _prepare_direct_stage(run_id: int, agent_id: int):
+    """阶段 1: 短 session 完成 claim 与 prompt 构建，随后立即归还连接。"""
     with SessionLocal() as db:
         run = db.get(AgentRun, run_id)
         agent = db.get(Agent, agent_id)
         if run is None or agent is None or run.status != "queued":
+            return None
+        prepared = _prepare_run(db, run, agent)
+        if prepared is None:
+            return None
+        task, lease_token, trigger, context, roster = prepared
+        discussion = discussion_service.build_turn_block(db, run, trigger)
+        prompt = _build_prompt(agent, task, trigger, context, roster, discussion=discussion)
+        snapshot = SimpleNamespace(
+            id=agent.id, handle=agent.handle, muse_cookie_enc=agent.muse_cookie_enc,
+            muse_proxy_url=agent.muse_proxy_url, muse_session_id=agent.muse_session_id,
+        )
+        trigger_rows = (trigger.meta or {}).get("attachments") or [] if trigger is not None else []
+        trigger_inbox = str(getattr(trigger, "sender_type", "human")) == "agent" if trigger is not None else False
+        await _broadcast_status(db, agent, task, run)
+    return task, lease_token, prompt, snapshot, run.channel_id, trigger_rows, trigger_inbox
+
+
+async def _direct_network_stage(run_id: int, agent_id: int, prepared) -> str:
+    """阶段 2: 无 session 执行附件上传、会话创建与 Meta 回复等待。"""
+    task, lease_token, prompt, snapshot, channel_id, trigger_rows, trigger_inbox = prepared
+    task_id = task.id
+    await asyncio.to_thread(_sync_local_pull_cache, agent_id, channel_id)
+    attachments = await asyncio.to_thread(_stage_trigger_attachments, snapshot, trigger_rows, trigger_inbox)
+    if attachments:
+        prompt = f"{prompt}\n\n【主人附件】\n{attachments}"
+    session_id = await asyncio.to_thread(_ensure_channel_session, run_id, agent_id)
+    on_progress = _progress_callback(asyncio.get_running_loop(), channel_id, snapshot, run_id)
+    lease_heartbeat = (
+        asyncio.create_task(_lease_heartbeat(task_id, lease_token))
+        if task_id is not None and lease_token else None
+    )
+    try:
+        return await _send_direct(snapshot, prompt, session_id, on_progress=on_progress)
+    finally:
+        if lease_heartbeat is not None:
+            lease_heartbeat.cancel()
+            with suppress(asyncio.CancelledError):
+                await lease_heartbeat
+
+
+async def _commit_direct_stage(run_id: int, agent_id: int, prepared, reply: str) -> None:
+    """阶段 3: 新短 session 发布回复并关闭 run/task。"""
+    task, lease_token, _prompt, _snapshot, _channel_id, _rows, _inbox = prepared
+    with SessionLocal() as db:
+        run = db.get(AgentRun, run_id)
+        agent = db.get(Agent, agent_id)
+        if run is None or agent is None:
             return
-        try:
-            prepared = _prepare_run(db, run, agent)
-            if prepared is None:
-                return
-            task, lease_token, trigger, context, roster = prepared
-            await _broadcast_status(db, agent, task, run)
-            await asyncio.to_thread(_sync_local_pull_cache, agent.id, run.channel_id)
-            discussion = discussion_service.build_turn_block(db, run, trigger)
-            prompt = _build_prompt(agent, task, trigger, context, roster, discussion=discussion)
-            attachments = await asyncio.to_thread(_stage_trigger_attachments, agent, trigger)
-            if attachments:
-                prompt = f"{prompt}\n\n【主人附件】\n{attachments}"
-            snapshot = SimpleNamespace(
-                id=agent.id, handle=agent.handle, muse_cookie_enc=agent.muse_cookie_enc,
-                muse_proxy_url=agent.muse_proxy_url, muse_session_id=agent.muse_session_id,
-            )
-            session_id = await asyncio.to_thread(_ensure_channel_session, run.id, agent.id)
-            on_progress = _progress_callback(asyncio.get_running_loop(), run.channel_id, agent, run.id)
-            lease_heartbeat = (
-                asyncio.create_task(_lease_heartbeat(task.id, lease_token))
-                if task.id is not None and lease_token else None
-            )
-            try:
-                reply = await _send_direct(snapshot, prompt, session_id, on_progress=on_progress)
-            finally:
-                if lease_heartbeat is not None:
-                    lease_heartbeat.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await lease_heartbeat
-            await _finish_success(db, run, agent, task, lease_token, reply)
-        except muse_direct_client.MuseCancelledError:
-            db.rollback()
-            logger.info("muse_direct run %s cancelled cleanly for @%s", run_id, agent.handle)
-        except muse_direct_client.MuseAuthError as error:
-            db.rollback()
-            logger.warning("muse_direct auth expired for @%s: %s", agent.handle, error)
-            await _fail_run(db, run_id, agent_id, "muse_auth_expired", auth_failed=True)
-        except Exception as error:  # noqa: BLE001
-            db.rollback()
-            logger.exception("muse_direct run %s failed: %s", run_id, error)
-            await _fail_run(db, run_id, agent_id, error_text._safe_error_summary(error))
+        await _finish_success(db, run, agent, task, lease_token, reply)
+
+
+async def process_run(run_id: int, agent_id: int) -> None:
+    """Process one direct run end to end without holding a DB connection during network I/O.
+
+    The Meta round-trip can block for tens of seconds; pinning a connection
+    across it exhausts the QueuePool under concurrent direct agents. Three
+    stages each hold a short-lived session only while touching the database.
+    """
+    try:
+        prepared = await _prepare_direct_stage(run_id, agent_id)
+    except Exception as error:  # noqa: BLE001
+        logger.exception("muse_direct run %s prepare failed: %s", run_id, error)
+        await _fail_run_fresh(run_id, agent_id, error_text._safe_error_summary(error))
+        return
+    if prepared is None:
+        return
+    try:
+        reply = await _direct_network_stage(run_id, agent_id, prepared)
+    except muse_direct_client.MuseCancelledError:
+        logger.info("muse_direct run %s cancelled cleanly for @%s", run_id, agent_id)
+        return
+    except muse_direct_client.MuseAuthError as error:
+        logger.warning("muse_direct auth expired for @%s: %s", agent_id, error)
+        await _fail_run_fresh(run_id, agent_id, "muse_auth_expired", auth_failed=True)
+        return
+    except Exception as error:  # noqa: BLE001
+        logger.exception("muse_direct run %s failed: %s", run_id, error)
+        await _fail_run_fresh(run_id, agent_id, error_text._safe_error_summary(error))
+        return
+    try:
+        await _commit_direct_stage(run_id, agent_id, prepared, reply)
+    except Exception as error:  # noqa: BLE001
+        logger.exception("muse_direct run %s finish failed: %s", run_id, error)
+        await _fail_run_fresh(run_id, agent_id, error_text._safe_error_summary(error))
 
 
 __all__ = [

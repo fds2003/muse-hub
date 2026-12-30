@@ -356,62 +356,106 @@ async def _finish_success(
     return completed
 
 
-async def process_run(run_id: int, agent_id: int) -> None:
-    """Process one queued hosted run end to end."""
-    started_at = time.perf_counter()
-    outcome = "ok"
+async def _fail_run_fresh(
+    run_id: int, agent_id: int, detail: str, *,
+    attempt_token: str | None = None, lease_token: str | None = None,
+) -> None:
+    """Fail a run from a fresh session, recovering attempt identity when needed."""
+    with SessionLocal() as db:
+        if attempt_token is None:
+            run = db.get(AgentRun, run_id)
+            if run is not None and run.status == "running" and run.attempt_token:
+                attempt_token = run.attempt_token
+                if run.task_id is not None:
+                    task_row = db.get(Task, run.task_id)
+                    if task_row is not None:
+                        lease_token = task_row.lease_token
+        if attempt_token is not None:
+            await _fail_run(
+                db, run_id, agent_id, detail,
+                attempt_token=attempt_token, lease_token=lease_token,
+            )
+
+
+def _prepare_hosted_stage(run_id: int, agent_id: int):
+    """阶段 1: 短 session 完成 claim 与上下文构建，随后立即归还连接。"""
     with SessionLocal() as db:
         run = db.get(AgentRun, run_id)
         agent = db.get(Agent, agent_id)
         if run is None or agent is None or run.status != "queued":
+            return None
+        prepared = _prepare_run(db, run, agent)
+        if prepared is None:
+            return None
+        task, lease_token, context = prepared
+        attempt_token = run.attempt_token
+        trigger = db.get(Message, run.trigger_message_id)
+        discussion = discussion_service.build_turn_block(db, run, trigger)
+        if discussion:
+            context = {**context, "discussion_turn": discussion}
+    return task, lease_token, context, attempt_token, agent
+
+
+async def _commit_hosted_stage(run_id: int, agent_id: int, task, lease_token: str, reply: str, attempt_token: str | None) -> None:
+    """阶段 3: 新短 session 发布回复并关闭 run/task。"""
+    with SessionLocal() as db:
+        run = db.get(AgentRun, run_id)
+        agent = db.get(Agent, agent_id)
+        if run is None or agent is None:
             return
-        attempt_token = None
-        lease_token = ""
-        try:
-            prepared = _prepare_run(db, run, agent)
-            if prepared is None:
+        if task.id is not None:
+            task = db.get(Task, task.id)
+            if task is None:
                 return
-            task, lease_token, context = prepared
-            attempt_token = run.attempt_token
-            trigger = db.get(Message, run.trigger_message_id)
-            discussion = discussion_service.build_turn_block(db, run, trigger)
-            if discussion:
-                context = {**context, "discussion_turn": discussion}
-            upstream_started = time.perf_counter()
-            try:
-                reply = await _call_wb2api(agent, task, context)
-            except Exception:
-                observability.record("hosted.upstream", time.perf_counter() - upstream_started,
-                                     result="error", run_id=run_id)
-                raise
-            observability.record("hosted.upstream", time.perf_counter() - upstream_started,
-                                 run_id=run_id)
-            db.rollback()
-            await _finish_success(db, run, agent, task, lease_token, reply, attempt_token)
-        except Exception as error:
-            outcome = "error"
-            db.rollback()
-            logger.exception("hosted run %s failed: %s", run_id, error)
-            token, effective_lease = attempt_token, lease_token
-            if token is None:
-                # The failure happened during _prepare_run after the claim was
-                # committed: recover the attempt identity so we fail this run
-                # (and its task) instead of silently re-queueing forever.
-                db.refresh(run)
-                if run.status == "running" and run.attempt_token:
-                    token = run.attempt_token
-                    if run.task_id is not None:
-                        task_row = db.get(Task, run.task_id)
-                        if task_row is not None:
-                            effective_lease = task_row.lease_token
-            if token is not None:
-                await _fail_run(
-                    db, run_id, agent_id, str(error),
-                    attempt_token=token, lease_token=effective_lease,
-                )
-        finally:
-            observability.record("run.total", time.perf_counter() - started_at,
-                                 result=outcome, run_id=run_id)
+        await _finish_success(db, run, agent, task, lease_token, reply, attempt_token)
+
+
+async def process_run(run_id: int, agent_id: int) -> None:
+    """Process one queued hosted run without holding a DB connection during the LLM call.
+
+    The WB2API round-trip can block for tens of seconds; pinning a connection
+    across it exhausts the QueuePool under concurrent hosted agents. Three
+    stages each hold a short-lived session only while touching the database.
+    """
+    started_at = time.perf_counter()
+    outcome = "ok"
+    try:
+        prepared = _prepare_hosted_stage(run_id, agent_id)
+    except Exception as error:
+        outcome = "error"
+        logger.exception("hosted run %s prepare failed: %s", run_id, error)
+        await _fail_run_fresh(run_id, agent_id, str(error))
+        observability.record("run.total", time.perf_counter() - started_at, result=outcome, run_id=run_id)
+        return
+    if prepared is None:
+        observability.record("run.total", time.perf_counter() - started_at, result=outcome, run_id=run_id)
+        return
+    task, lease_token, context, attempt_token, agent = prepared
+    upstream_started = time.perf_counter()
+    try:
+        reply = await _call_wb2api(agent, task, context)
+    except Exception as error:
+        outcome = "error"
+        observability.record("hosted.upstream", time.perf_counter() - upstream_started, result="error", run_id=run_id)
+        logger.exception("hosted run %s failed: %s", run_id, error)
+        await _fail_run_fresh(
+            run_id, agent_id, str(error),
+            attempt_token=attempt_token, lease_token=lease_token,
+        )
+        observability.record("run.total", time.perf_counter() - started_at, result=outcome, run_id=run_id)
+        return
+    observability.record("hosted.upstream", time.perf_counter() - upstream_started, run_id=run_id)
+    try:
+        await _commit_hosted_stage(run_id, agent_id, task, lease_token, reply, attempt_token)
+    except Exception as error:
+        outcome = "error"
+        logger.exception("hosted run %s finish failed: %s", run_id, error)
+        await _fail_run_fresh(
+            run_id, agent_id, str(error),
+            attempt_token=attempt_token, lease_token=lease_token,
+        )
+    finally:
+        observability.record("run.total", time.perf_counter() - started_at, result=outcome, run_id=run_id)
 
 
 async def _post_failure_notice(db, run: AgentRun, agent: Agent, detail: str) -> None:

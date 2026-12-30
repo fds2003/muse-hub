@@ -107,7 +107,9 @@ def _mount_frontend(application: FastAPI) -> None:
         candidate = (static_dir / full_path).resolve()
         if full_path and candidate.is_file() and static_dir in candidate.parents:
             return FileResponse(candidate)
-        return FileResponse(index_file)
+        # index.html 必须 no-cache，否则升级后浏览器/代理会继续用旧 index.html，
+        # 引用已不存在的旧 hash JS，导致前端资源加载失败（经典 SPA 升级缓存坑）。
+        return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
 
 
 def _register_routers(application: FastAPI) -> None:

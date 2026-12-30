@@ -28,6 +28,12 @@ engine = create_engine(
     DATABASE_URL,
     connect_args={"check_same_thread": False},
     pool_pre_ping=True,
+    # 连接池上限与快速失败：网络 I/O 必须在 session 外执行（见 muse_direct_runtime/
+    # hosted_runner 的 process_run），但并发短事务仍可能瞬时抢占连接。调大上限并缩短
+    # 等待时间，避免单个慢请求拖垮整池时其他请求卡死 30 秒。
+    pool_size=10,
+    max_overflow=30,
+    pool_timeout=10,
 )
 
 
