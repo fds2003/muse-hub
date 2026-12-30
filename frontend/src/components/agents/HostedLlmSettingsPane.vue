@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { PlugZap } from 'lucide-vue-next'
 import { agentApi } from '@/api/agents'
 import { ApiError } from '@/api/client'
@@ -20,6 +20,8 @@ const props = defineProps<{
   apiKey: string
   modelId: string
   hasSavedKey?: boolean
+  savedKeyBaseUrl?: string | null
+  clearSavedKey?: boolean
   agentId?: number | null
 }>()
 
@@ -27,11 +29,17 @@ const emit = defineEmits<{
   (e: 'update:baseUrl', value: string): void
   (e: 'update:apiKey', value: string): void
   (e: 'update:modelId', value: string): void
+  (e: 'clearSavedKey'): void
 }>()
 
 const testing = ref(false)
 const feedback = ref('')
 const failed = ref(false)
+const keyTargetMismatch = computed(() => {
+  if (!props.hasSavedKey || !props.baseUrl.trim() || !props.savedKeyBaseUrl) return false
+  const norm = (value: string) => value.trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '').toLowerCase()
+  return norm(props.baseUrl) !== norm(props.savedKeyBaseUrl)
+})
 
 function applyPreset(preset: LlmPreset): void {
   emit('update:baseUrl', preset.baseUrl)
@@ -51,7 +59,7 @@ async function testConnection(): Promise<void> {
       llm_base_url: url,
       llm_api_key: props.apiKey.trim() || undefined,
       model_id: model,
-      agent_id: props.agentId ?? undefined,
+      agent_id: props.clearSavedKey ? undefined : (props.agentId ?? undefined),
     })
     failed.value = !res.ok
     feedback.value = res.ok
@@ -84,9 +92,14 @@ async function testConnection(): Promise<void> {
     <div class="space-y-1">
       <label class="text-[#52525B] font-medium">{{ $t('agents.0915') }}</label>
       <input :value="apiKey" type="password" autocomplete="off"
-        :placeholder="hasSavedKey ? $t('agents.0916') : $t('agents.0917')"
+        :placeholder="clearSavedKey ? $t('agents.0932') : hasSavedKey ? $t('agents.0916') : $t('agents.0917')"
         class="min-h-10 w-full px-3 py-2 rounded-md border border-[#EAEAEF] bg-white focus:outline-none focus:border-[#2563EB]"
         @input="emit('update:apiKey', ($event.target as HTMLInputElement).value)" />
+      <p v-if="keyTargetMismatch" class="text-[11px] text-[#B45309]">{{ $t('agents.0931') }}</p>
+      <button v-if="hasSavedKey" type="button"
+        class="inline-flex min-h-10 items-center rounded-md border border-[#EAEAEF] bg-white px-2.5 py-1 text-[11px] sm:min-h-0"
+        :class="clearSavedKey ? 'text-[#B91C1C] border-[#FCA5A5] bg-[#FEF2F2]' : 'text-[#52525B] hover:bg-[#F4F4F5]'"
+        @click="emit('clearSavedKey')">{{ clearSavedKey ? $t('agents.0932') : $t('agents.0930') }}</button>
     </div>
     <div class="space-y-1">
       <label class="text-[#52525B] font-medium">{{ $t('agents.0918') }}</label>

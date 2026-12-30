@@ -39,6 +39,7 @@ class AgentRun(IdMixin, CreatedAtMixin, Base):
     trigger_type: Mapped[str] = mapped_column(String(16), nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="queued", nullable=False)
     hop_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    attempt_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

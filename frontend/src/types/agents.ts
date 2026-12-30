@@ -22,6 +22,7 @@ export interface AgentOut {
   transport: AgentTransport
   model_id: string | null
   llm_base_url?: string | null
+  llm_api_key_base_url?: string | null
   has_llm_api_key?: boolean
   capabilities: string[]
   status: AgentStatus

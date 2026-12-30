@@ -49,4 +49,17 @@ describe('HostedLlmSettingsPane', () => {
     expect(wrapper.text()).not.toMatch(/[\u4e00-\u9fff]/)
     expect(wrapper.text()).toContain('Test Connection')
   })
+
+  it('offers explicit clear and warns when the saved key binds another endpoint', async () => {
+    const wrapper = mount(HostedLlmSettingsPane, {
+      props: {
+        baseUrl: 'https://new.example.com/v1', apiKey: '', modelId: 'm',
+        hasSavedKey: true, savedKeyBaseUrl: 'https://old.example.com/v1', agentId: 7,
+      },
+    })
+    expect(wrapper.text()).toContain('绑定到其他地址')
+    const clear = wrapper.findAll('button').find((item) => item.text().includes('清除已保存的 Key'))
+    await clear!.trigger('click')
+    expect(wrapper.emitted('clearSavedKey')).toBeTruthy()
+  })
 })

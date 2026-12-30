@@ -53,3 +53,9 @@ export interface MessageOut {
   created_at: string
   meta?: MessageMeta
 }
+
+export interface MessageCreatedOut extends MessageOut {
+  triggered_agent_ids: number[]
+  routing_strategy: string | null
+  hop_limit_reached: boolean
+}

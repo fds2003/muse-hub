@@ -248,5 +248,9 @@ export default {
   "chat.0247": "e.g. For login verification only — report back when done",
   "chat.0248": "Connection lost. Reconnecting automatically…",
   "chat.0249": "Reconnect",
-  "chat.0250": "Up to 4 files per upload; taking the first 4"
+  "chat.0250": "Up to 4 files per upload; taking the first 4",
+  "chat.0251": "Message saved and dispatched to an agent",
+  "chat.0252": "Message saved (channel muted or hop limit reached; not dispatched by design)",
+  "chat.0253": "Message saved, but no agent can handle it. Configure an agent, test its connection, or complete the handshake.",
+  "chat.0254": "Configure / test connection"
 } as const

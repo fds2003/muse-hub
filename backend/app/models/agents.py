@@ -34,6 +34,7 @@ class Agent(IdMixin, CreatedAtMixin, Base):
     model_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     llm_base_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     llm_api_key_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    llm_api_key_base_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     capabilities_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
     muse_cookie_enc: Mapped[str | None] = mapped_column(Text, nullable=True)

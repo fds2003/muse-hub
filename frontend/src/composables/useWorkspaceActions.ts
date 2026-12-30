@@ -6,7 +6,21 @@ import { messageApi } from '@/api/messages'
 import { taskApi } from '@/api/tasks'
 import { ApiError } from '@/api/client'
 import { useWorkspaceStore } from '@/stores/workspace'
-import type { MessageOut } from '@/types/muse'
+import type { MessageCreatedOut, MessageOut } from '@/types/muse'
+
+export type SendReceiptState = 'delivered' | 'saved_design' | 'saved_no_executor'
+
+export function classifySendReceipt(sent: MessageCreatedOut): SendReceiptState {
+  if ((sent.triggered_agent_ids || []).length > 0) return 'delivered'
+  if (sent.hop_limit_reached || sent.routing_strategy === 'muted' || sent.routing_strategy === 'hop_limit') {
+    return 'saved_design'
+  }
+  return 'saved_no_executor'
+}
+
+function isNotFound(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 404
+}
 
 export function useWorkspaceActions() {
   const store = useWorkspaceStore()
@@ -14,10 +28,23 @@ export function useWorkspaceActions() {
   async function onSendMessage(payload: { content: string; mode: 'chat' | 'discuss'; attachmentIds: string[]; onFail?: () => void }) {
     if (!store.activeChannelId) return
     const channelId = store.activeChannelId
+    const gen = store.getChannelGeneration(channelId)
     try {
       const sent = await channelApi.postMessage(channelId, payload.content, payload.mode, payload.attachmentIds)
-      store.upsertMessage(channelId, sent)
+      store.upsertMessageIfCurrent(channelId, sent, gen)
+      const receipt = classifySendReceipt(sent)
+      if (receipt === 'delivered') {
+        store.pushToast(i18nText('chat.0251'), 'success')
+      } else if (receipt === 'saved_design') {
+        store.pushToast(i18nText('chat.0252'), 'info')
+      } else {
+        store.pushToast(i18nText('chat.0253'), 'info', {
+          kind: 'open-agent-setup',
+          labelKey: 'chat.0254',
+        })
+      }
     } catch (err) {
+      if (isNotFound(err)) store.handleChannelGone(channelId)
       payload.onFail?.()
       store.pushToast(err instanceof ApiError ? err.message : i18nText("common.0039"), 'error')
     }
@@ -35,35 +62,46 @@ export function useWorkspaceActions() {
   }
 
   async function onClearChannel() {
-    if (!store.activeChannel || !await confirmDialog(i18nText("common.0043", { "0": store.activeChannel.name }))) return
+    const channel = store.activeChannel
+    if (!channel || !await confirmDialog(i18nText("common.0043", { "0": channel.name }))) return
+    const channelId = channel.id
+    const gen = store.getChannelGeneration(channelId)
     try {
-      await channelApi.clearMessages(store.activeChannel.id, true)
-      store.clearChannelMessages(store.activeChannel.id)
+      await channelApi.clearMessages(channelId, true)
+      if (store.getChannelGeneration(channelId) !== gen) return
+      store.clearChannelMessages(channelId)
       store.pushToast(i18nText("common.0044"), 'success')
     } catch (err) {
+      if (isNotFound(err)) store.handleChannelGone(channelId)
       store.pushToast(err instanceof ApiError ? err.message : i18nText("common.0045"), 'error')
     }
   }
 
   async function onDeleteChannel() {
-    if (!store.activeChannel || !await confirmDialog(i18nText("common.0046", { "0": store.activeChannel.name }))) return
-    const channelId = store.activeChannel.id
+    const channel = store.activeChannel
+    if (!channel || !await confirmDialog(i18nText("common.0046", { "0": channel.name }))) return
+    const channelId = channel.id
+    const gen = store.getChannelGeneration(channelId)
     try {
       await channelApi.remove(channelId)
-      store.dropChannelCache(channelId)
-      store.activeChannelId = null
+      if (store.getChannelGeneration(channelId) !== gen) return
+      store.handleChannelGone(channelId)
       await store.refreshAll()
       store.pushToast(i18nText("common.0047"), 'success')
     } catch (err) {
+      if (isNotFound(err)) store.handleChannelGone(channelId)
       store.pushToast(err instanceof ApiError ? err.message : i18nText("common.0048"), 'error')
     }
   }
 
   async function onToggleMute() {
     if (!store.activeChannel) return
+    const channelId = store.activeChannel.id
+    const gen = store.getChannelGeneration(channelId)
     try {
-      const res = await channelApi.setMute(store.activeChannel.id, !store.activeChannel.is_muted)
-      store.activeChannel.is_muted = res.is_muted
+      const res = await channelApi.setMute(channelId, !store.activeChannel.is_muted)
+      const target = store.channels.find((c) => c.id === channelId)
+      if (target && store.getChannelGeneration(channelId) === gen) target.is_muted = res.is_muted
       store.pushToast(res.is_muted ? i18nText("common.0049", { "0": res.cancelled_runs }) : i18nText("common.0050"), 'info')
     } catch (err) {
       store.pushToast(err instanceof ApiError ? err.message : i18nText("common.0051"), 'error')
@@ -71,9 +109,15 @@ export function useWorkspaceActions() {
   }
 
   async function onChooseOption(payload: { messageId: number; option: string; widgetId?: string | null }) {
+    const channelId = store.activeChannelId
+    const gen = channelId !== null ? store.getChannelGeneration(channelId) : 0
     try {
       const updated = await messageApi.choose(payload.messageId, payload.option, payload.widgetId)
-      if (store.activeChannelId) store.upsertMessage(store.activeChannelId, updated)
+      const targetId = channelId ?? updated.channel_id ?? null
+      if (targetId !== null) {
+        if (channelId !== null) store.upsertMessageIfCurrent(channelId, updated, gen)
+        else store.upsertMessage(targetId, updated)
+      }
       store.pushToast(i18nText("common.0052", { "0": payload.option }), 'success')
     } catch (err) {
       store.pushToast(err instanceof ApiError ? err.message : i18nText("common.0053"), 'error')
@@ -81,9 +125,13 @@ export function useWorkspaceActions() {
   }
 
   async function onDeleteMessage(messageId: number) {
+    const channelId = store.activeChannelId
+    const gen = channelId !== null ? store.getChannelGeneration(channelId) : 0
     try {
       await messageApi.remove(messageId)
-      if (store.activeChannelId) store.removeMessage(store.activeChannelId, messageId)
+      if (channelId !== null && store.getChannelGeneration(channelId) === gen) {
+        store.removeMessage(channelId, messageId)
+      }
     } catch (err) {
       store.pushToast(err instanceof ApiError ? err.message : i18nText("common.0054"), 'error')
     }
@@ -114,13 +162,24 @@ export function useWorkspaceActions() {
     }
   }
 
+  async function refreshContextIfCurrent(channelId: number, gen: number) {
+    const ctx = await channelApi.getContext(channelId)
+    if (store.activeChannelId === channelId && store.getChannelGeneration(channelId) === gen) {
+      store.contextBundle = ctx
+    }
+  }
+
   async function onPinContext(payload: { content: string; kind: 'decision' | 'fact' }) {
     if (!store.activeChannelId) return
+    const channelId = store.activeChannelId
+    const gen = store.getChannelGeneration(channelId)
     try {
-      await channelApi.pinContext(store.activeChannelId, payload.content, payload.kind)
-      store.contextBundle = await channelApi.getContext(store.activeChannelId)
+      await channelApi.pinContext(channelId, payload.content, payload.kind)
+      if (store.getChannelGeneration(channelId) !== gen) return
+      await refreshContextIfCurrent(channelId, gen)
       store.pushToast(i18nText("common.0059"), 'success')
     } catch (err) {
+      if (isNotFound(err)) store.handleChannelGone(channelId)
       store.pushToast(err instanceof ApiError ? err.message : i18nText("common.0060"), 'error')
     }
   }
@@ -133,11 +192,15 @@ export function useWorkspaceActions() {
 
   async function onDeleteContext(itemId: number) {
     if (!store.activeChannelId) return
+    const channelId = store.activeChannelId
+    const gen = store.getChannelGeneration(channelId)
     try {
-      await channelApi.deleteContext(store.activeChannelId, itemId)
-      store.contextBundle = await channelApi.getContext(store.activeChannelId)
+      await channelApi.deleteContext(channelId, itemId)
+      if (store.getChannelGeneration(channelId) !== gen) return
+      await refreshContextIfCurrent(channelId, gen)
       store.pushToast(i18nText("common.0061"), 'info')
     } catch (err) {
+      if (isNotFound(err)) store.handleChannelGone(channelId)
       store.pushToast(err instanceof ApiError ? err.message : i18nText("common.0062"), 'error')
     }
   }
@@ -157,21 +220,32 @@ export function useWorkspaceActions() {
     await store.loadMuseNativeTasks()
   }
 
+  async function reloadActiveIfCurrent(channelId: number | null, gen: number) {
+    if (channelId === null) return
+    if (store.activeChannelId === channelId && store.getChannelGeneration(channelId) === gen) {
+      await store.loadActiveChannelData(channelId)
+    }
+  }
+
   async function onCancelTask(taskId: number) {
+    const channelId = store.activeChannelId
+    const gen = channelId !== null ? store.getChannelGeneration(channelId) : 0
     try {
       await taskApi.update(taskId, { status: 'cancelled' })
       store.pushToast(i18nText("common.0064", { "0": taskId }))
-      if (store.activeChannelId) await store.loadActiveChannelData(store.activeChannelId)
+      await reloadActiveIfCurrent(channelId, gen)
     } catch (err) {
       store.pushToast(err instanceof ApiError ? err.message : i18nText("common.0065"), 'error')
     }
   }
 
   async function onReassignTask(payload: { taskId: number; agentId: number }) {
+    const channelId = store.activeChannelId
+    const gen = channelId !== null ? store.getChannelGeneration(channelId) : 0
     try {
       await taskApi.update(payload.taskId, { assignee_agent_id: payload.agentId })
       store.pushToast(i18nText("common.0066", { "0": payload.taskId }), 'success')
-      if (store.activeChannelId) await store.loadActiveChannelData(store.activeChannelId)
+      await reloadActiveIfCurrent(channelId, gen)
     } catch (err) {
       store.pushToast(err instanceof ApiError ? err.message : i18nText("common.0067"), 'error')
     }

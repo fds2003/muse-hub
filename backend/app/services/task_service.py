@@ -503,13 +503,29 @@ def _transition_task(
         extra["current_step"] = "等待主人验收交付"
         extra["lease_token"] = None
         extra["lease_expires_at"] = None
-    cas_task_transition(db, task.id, task.status, target, actor=actor, event_detail=event_detail, **extra)
+    cas_task_transition(
+        db, task.id, task.status, target, commit=False, actor=actor,
+        event_detail=event_detail, **extra,
+    )
     if target in TERMINAL_STATUSES:
-        _cancel_task_runs(db, task.id)
+        _cancel_task_runs(db, task.id, commit=False)
+        _release_task_agent(db, task.id)
     if was_waiting_review and target in TERMINAL_STATUSES:
         _release_review_assignee(db, task.id, review_assignee_id)
-        db.commit()
+    db.commit()
     return get_task(db, task.id)
+
+
+def _release_task_agent(db: Session, task_id: int) -> None:
+    """Return any agent parked on a terminated task to the idle pool."""
+    db.execute(
+        update(Agent)
+        .where(
+            Agent.current_task_id == task_id,
+            Agent.status.in_(("working", "thinking", "waiting_human")),
+        )
+        .values(status="idle", current_task_id=None, current_step="任务已结束", progress=0)
+    )
 
 
 def _cancel_queued_task_runs(
@@ -522,24 +538,25 @@ def _cancel_queued_task_runs(
     result = db.execute(
         update(AgentRun)
         .where(*conditions)
-        .values(status="cancelled", finished_at=utcnow(), error_detail=reason)
+        .values(status="cancelled", finished_at=utcnow(), error_detail=reason, attempt_token=None)
     )
     if commit:
         db.commit()
     return int(result.rowcount or 0)
 
 
-def _cancel_task_runs(db: Session, task_id: int) -> int:
-    """Cancel queued and waiting-approval runs belonging to a terminal task."""
+def _cancel_task_runs(db: Session, task_id: int, commit: bool = True) -> int:
+    """Cancel active and waiting runs belonging to a terminal task."""
     result = db.execute(
         update(AgentRun)
         .where(
             AgentRun.task_id == task_id,
-            AgentRun.status.in_(("queued", "waiting_approval")),
+            AgentRun.status.in_(("queued", "running", "waiting_approval")),
         )
-        .values(status="cancelled", finished_at=utcnow(), error_detail="task_cancelled")
+        .values(status="cancelled", finished_at=utcnow(), error_detail="task_cancelled", attempt_token=None)
     )
-    db.commit()
+    if commit:
+        db.commit()
     return int(result.rowcount or 0)
 
 
@@ -550,9 +567,12 @@ def cancel_run_after_claim_loss(db: Session, run_id: int, agent_id: int) -> Agen
         .where(
             AgentRun.id == run_id,
             AgentRun.agent_id == agent_id,
-            AgentRun.status.in_(("queued", "running")),
+            AgentRun.status == "queued",
         )
-        .values(status="cancelled", finished_at=utcnow(), error_detail="task_claimed_by_other")
+        .values(
+            status="cancelled", finished_at=utcnow(), error_detail="task_claimed_by_other",
+            attempt_token=None,
+        )
     )
     if result.rowcount == 0:
         db.rollback()
@@ -575,7 +595,10 @@ def _reassign_task(
                 AgentRun.agent_id == previous_id,
                 AgentRun.status.in_(("queued", "running")),
             )
-            .values(status="cancelled", finished_at=utcnow(), error_detail="task_reassigned")
+            .values(
+                status="cancelled", finished_at=utcnow(), error_detail="task_reassigned",
+                attempt_token=None,
+            )
         )
         task.status = "pending"
         task.lease_token = None
@@ -603,7 +626,10 @@ def _queue_task_run(db: Session, task: Task, channel: Channel, assignee: Agent |
         db.execute(
             update(AgentRun)
             .where(AgentRun.id == existing.id, AgentRun.status.in_(("cancelled", "failed")))
-            .values(status="queued", error_detail=None, started_at=None, finished_at=None)
+            .values(
+                status="queued", error_detail=None, started_at=None, finished_at=None,
+                attempt_token=None,
+            )
         )
 
 
@@ -627,7 +653,10 @@ def _revive_or_queue_run(db: Session, task: Task, channel: Channel, card: Messag
         db.execute(
             update(AgentRun)
             .where(AgentRun.id == existing.id, AgentRun.status.in_(("cancelled", "failed", "done")))
-            .values(status="queued", error_detail=None, finished_at=None)
+            .values(
+                status="queued", error_detail=None, started_at=None, finished_at=None,
+                attempt_token=None,
+            )
         )
 
 
@@ -664,7 +693,9 @@ def _inject_upstream_context(child: Task, parent: Task) -> None:
     child.current_step = "前置任务已完成，等待执行"
 
 
-def wake_downstream_tasks(db: Session, finished: Task) -> list[tuple[Task, list[AgentRun]]]:
+def wake_downstream_tasks(
+    db: Session, finished: Task, commit: bool = True
+) -> list[tuple[Task, list[AgentRun]]]:
     """Queue pending children once their dependency reached done and audit the wake."""
     if finished.status != "done":
         return []
@@ -686,7 +717,10 @@ def wake_downstream_tasks(db: Session, finished: Task) -> list[tuple[Task, list[
             "finished_task_id": finished.id, "queued_runs": len(runs),
         })
         woken.append((child, runs))
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return woken
 
 
@@ -808,8 +842,9 @@ def review_task(
     )
     _close_review_runs(db, task_id, "done", "review_approved")
     _release_review_assignee(db, task_id, task.assignee_agent_id)
+    woken = wake_downstream_tasks(db, approved, commit=False)
     db.commit()
-    return approved, [], wake_downstream_tasks(db, approved)
+    return approved, [], woken
 
 
 def cas_task_transition(
@@ -840,7 +875,10 @@ def cas_task_transition(
     return get_task(db, task_id)
 
 
-def claim_task(db: Session, task_id: int, agent_id: int, lease_seconds: int = LEASE_SECONDS) -> tuple[Task, str]:
+def claim_task(
+    db: Session, task_id: int, agent_id: int, lease_seconds: int = LEASE_SECONDS,
+    commit: bool = True,
+) -> tuple[Task, str]:
     """Claim a pending task with a TTL lease using a status-guarded update."""
     task = get_task(db, task_id)
     if task.assignee_agent_id is not None and task.assignee_agent_id != agent_id:
@@ -874,7 +912,10 @@ def claim_task(db: Session, task_id: int, agent_id: int, lease_seconds: int = LE
         db, task_id, "task_claimed_by_other", commit=False, exclude_agent_id=agent_id
     )
     record_event(db, task_id, "claimed", f"agent:{agent_id}", {"lease_seconds": lease_seconds})
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return get_task(db, task_id), token
 
 
@@ -893,37 +934,60 @@ def renew_lease(db: Session, task_id: int, lease_token: str, lease_seconds: int 
     return get_task(db, task_id)
 
 
+def _expire_one_lease(db: Session, task_id: int, now) -> int:
+    """Fail one expired task and release its local run and agent."""
+    result = db.execute(
+        update(Task)
+        .where(Task.id == task_id, Task.status == "running", Task.lease_expires_at < now)
+        .values(
+            status="failed",
+            error_detail="lease_expired",
+            lease_token=None,
+            lease_expires_at=None,
+            updated_at=utcnow(),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if not result.rowcount:
+        return 0
+    record_event(db, task_id, "status_changed", "system", {
+        "from": ["running"], "to": "failed", "reason": "lease_expired",
+    })
+    db.execute(
+        update(AgentRun)
+        .where(
+            AgentRun.task_id == task_id,
+            AgentRun.status.in_(("running", "waiting_approval")),
+        )
+        .values(
+            status="failed", finished_at=utcnow(), error_detail="lease_expired",
+            attempt_token=None,
+        )
+    )
+    db.execute(
+        update(Agent)
+        .where(
+            Agent.current_task_id == task_id,
+            Agent.status.in_(("working", "thinking", "waiting_human")),
+        )
+        .values(status="idle", current_task_id=None, current_step="租约过期，已释放", progress=0)
+    )
+    return 1
+
+
 def expire_stale_leases(db: Session) -> int:
     """Mark running tasks whose lease expired as failed(lease_expired)."""
     now = utcnow()
-    task_ids = list(
-        db.scalars(
-            select(Task.id).where(
-                Task.status == "running",
-                Task.lease_expires_at.is_not(None),
-                Task.lease_expires_at < now,
-            )
-        ).all()
-    )
-    expired = 0
-    for task_id in task_ids:
-        result = db.execute(
-            update(Task)
-            .where(Task.id == task_id, Task.status == "running", Task.lease_expires_at < now)
-            .values(
-                status="failed",
-                error_detail="lease_expired",
-                lease_token=None,
-                lease_expires_at=None,
-                updated_at=utcnow(),
-            )
+    task_ids = list(db.scalars(
+        select(Task.id).where(
+            Task.status == "running",
+            Task.lease_expires_at.is_not(None),
+            Task.lease_expires_at < now,
         )
-        if result.rowcount:
-            record_event(db, task_id, "status_changed", "system", {
-                "from": ["running"], "to": "failed", "reason": "lease_expired",
-            })
-        expired += int(result.rowcount or 0)
+    ).all())
+    expired = sum(_expire_one_lease(db, task_id, now) for task_id in task_ids)
     db.commit()
+    db.expire_all()
     return expired
 
 

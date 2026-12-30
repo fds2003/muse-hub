@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { AlertCircle, CheckCircle2, Info } from 'lucide-vue-next'
+import type { ToastAction } from '@/stores/workspace'
 
-defineProps<{ toasts: Array<{ id: number; text: string; tone: 'info' | 'success' | 'error' }> }>()
+const props = defineProps<{ toasts: Array<{ id: number; text: string; tone: 'info' | 'success' | 'error'; action?: ToastAction }> }>()
+const emit = defineEmits<{ (e: 'action', action: ToastAction): void }>()
 
 const icons = { info: Info, success: CheckCircle2, error: AlertCircle }
 const tones = {
@@ -19,13 +21,19 @@ const tones = {
     aria-atomic="true"
   >
     <div
-      v-for="t in toasts"
+      v-for="t in props.toasts"
       :key="t.id"
-      class="flex items-start gap-2 px-3.5 py-2.5 rounded-xl text-xs leading-relaxed shadow-[0_12px_32px_rgba(0,0,0,0.14)] max-w-full"
+      class="flex items-start gap-2 px-3.5 py-2.5 rounded-xl text-xs leading-relaxed shadow-[0_12px_32px_rgba(0,0,0,0.14)] max-w-full pointer-events-auto"
       :class="tones[t.tone]"
     >
       <component :is="icons[t.tone]" class="w-4 h-4 shrink-0 mt-[1px]" aria-hidden="true" />
-      <span class="break-words min-w-0">{{ t.text }}</span>
+      <span class="break-words min-w-0 flex-1">{{ t.text }}</span>
+      <button
+        v-if="t.action"
+        type="button"
+        class="shrink-0 underline underline-offset-2 font-semibold"
+        @click="emit('action', t.action)"
+      >{{ $t(t.action.labelKey) }}</button>
     </div>
   </div>
 </template>

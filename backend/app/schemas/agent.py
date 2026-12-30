@@ -61,6 +61,7 @@ class AgentOut(BaseModel):
     transport: str
     model_id: str | None
     llm_base_url: str | None = None
+    llm_api_key_base_url: str | None = None
     has_llm_api_key: bool = False
     capabilities: list[str]
     status: str

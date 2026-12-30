@@ -117,6 +117,7 @@ def _reset_run(db: Session, run: AgentRun) -> AgentRun:
     run.error_detail = None
     run.started_at = None
     run.finished_at = None
+    run.attempt_token = None
     return run
 
 

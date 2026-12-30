@@ -171,7 +171,7 @@ def _existing_result(db: Session, message: Message) -> dict | None:
     }
 
 
-def _route_dm(db: Session, channel: Channel, message: Message) -> dict:
+def _route_dm(db: Session, channel: Channel, message: Message, commit: bool = True) -> dict:
     """DM messages trigger their target agent directly without an @ mention."""
     target = db.get(Agent, channel.dm_agent_id) if channel.dm_agent_id else None
     cancelled = _cancel_auto_continuations(db, channel) if message.sender_type == "human" else []
@@ -181,7 +181,7 @@ def _route_dm(db: Session, channel: Channel, message: Message) -> dict:
         db, channel, message, "dm", [target.handle] if target else [], [run.agent_id for run in runs],
         "私聊消息直达目标智能体",
     )
-    db.commit()
+    _finish_route(db, commit)
     return {
         "triggered_agent_ids": [run.agent_id for run in runs],
         "routing_strategy": "dm",
@@ -252,7 +252,10 @@ def _single_target(
     db: Session, channel: Channel, message: Message, pairs: list[tuple[Agent, ChannelMember]]
 ) -> tuple[Agent | None, str]:
     """Choose one online member: name > active task > last speaker > idle coordinator > idle RR."""
-    filtered = [(agent, member) for agent, member in pairs if agent.id != message.sender_id]
+    filtered = [
+        (agent, member) for agent, member in pairs
+        if not (message.sender_type == "agent" and agent.id == message.sender_id)
+    ]
     if target := _text_mentioned_target(filtered, message.content):
         return target, "文本提及成员名"
     if target := _recent_task_target(db, channel.id, filtered):
@@ -315,17 +318,26 @@ def _round_robin(
     return [agents[(start + offset) % len(agents)] for offset in range(count)]
 
 
-def route_message(db: Session, channel: Channel, message: Message, dispatch_mode: str = "chat") -> dict:
+def _finish_route(db: Session, commit: bool) -> None:
+    """Commit or flush a routing transaction according to the caller's preference."""
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+
+
+def route_message(db: Session, channel: Channel, message: Message, dispatch_mode: str = "chat",
+                  *, commit: bool = True) -> dict:
     """Route one message through mention, discuss/router and guard stages."""
     existing = _existing_result(db, message)
     if existing is not None:
         return existing
     if channel.is_muted:
         _write_decision(db, channel, message, "muted", [], [], "频道已静音")
-        db.commit()
+        _finish_route(db, commit)
         return {"triggered_agent_ids": [], "routing_strategy": "muted", "hop_limit_reached": False, "cancelled_run_ids": []}
     if channel.channel_type == "dm":
-        return _route_dm(db, channel, message)
+        return _route_dm(db, channel, message, commit=commit)
     cancelled = _cancel_auto_continuations(db, channel) if message.sender_type == "human" else []
     raw_mentions = parse_mentions(message.content)
     mentions = raw_mentions
@@ -337,7 +349,7 @@ def route_message(db: Session, channel: Channel, message: Message, dispatch_mode
     if message.hop_count >= channel.max_hops:
         notice = _system_notice(db, channel, message, f"⚠️ 已触发最大接力深度（max_hops={channel.max_hops}），自动路由停止。")
         decision = _write_decision(db, channel, message, "hop_limit", mentions, [], "达到 hop 上限")
-        db.commit()
+        _finish_route(db, commit)
         return {
             "triggered_agent_ids": [],
             "routing_strategy": "hop_limit",
@@ -353,7 +365,7 @@ def route_message(db: Session, channel: Channel, message: Message, dispatch_mode
     trigger_type = "discuss" if strategy == "discuss" else ("mention" if strategy == "mention" else "router")
     runs = _create_runs(db, channel, message, selected, trigger_type)
     decision = _write_decision(db, channel, message, strategy, candidates, [run.agent_id for run in runs], reason)
-    db.commit()
+    _finish_route(db, commit)
     return {
         "triggered_agent_ids": [run.agent_id for run in runs],
         "routing_strategy": strategy,

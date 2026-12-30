@@ -5,6 +5,7 @@ import type {
   ContextBundleOut,
   ContextItemOut,
   LiveRunItemOut,
+  MessageCreatedOut,
   MessageOut,
   PageData,
 } from '@/types/muse'
@@ -65,7 +66,7 @@ export const channelApi = {
     dispatchMode: 'chat' | 'discuss' | 'task' = 'chat',
     attachmentIds: string[] = [],
   ) =>
-    apiRequest<MessageOut>(`/api/channels/${channelId}/messages`, {
+    apiRequest<MessageCreatedOut>(`/api/channels/${channelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({
         content,

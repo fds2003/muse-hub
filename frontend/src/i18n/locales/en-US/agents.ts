@@ -922,5 +922,8 @@ export default {
   "agents.0926": "OpenAI-Compatible API",
   "agents.0927": "Key Saved",
   "agents.0928": "No Key",
-  "agents.0929": "View login email (Meta Accounts Center)"
+  "agents.0929": "View login email (Meta Accounts Center)",
+  "agents.0930": "Clear saved key",
+  "agents.0931": "The saved key is bound to another endpoint; changing the Base URL will not reuse it. Enter a new API Key or clear the old key.",
+  "agents.0932": "Saved key will be cleared on save"
 } as const

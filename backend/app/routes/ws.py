@@ -1,6 +1,7 @@
 """Browser WebSocket endpoint with JWT, Origin and channel subscriptions."""
 
 import logging
+import uuid
 
 import jwt
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
@@ -43,21 +44,28 @@ def _channel_exists(db: Session, channel_id: int) -> bool:
     return db.get(Channel, channel_id) is not None
 
 
-async def _handle_client_message(websocket: WebSocket, data: dict) -> None:
-    """Process subscribe/unsubscribe/ping control frames."""
+async def _handle_client_message(websocket: WebSocket, data: dict, conn_id: str) -> None:
+    """Process subscribe/unsubscribe/ping control frames with connection-scoped ACKs."""
     message_type = data.get("type")
     channel_id = data.get("channel_id")
+    req_id = data.get("req_id")
     if message_type in ("subscribe", "unsubscribe") and isinstance(channel_id, int):
         with SessionLocal() as db:
             exists = _channel_exists(db, channel_id)
         if not exists:
-            await websocket.send_json({"type": "error", "detail": "频道不存在"})
+            await websocket.send_json({
+                "type": "error", "detail": "频道不存在", "conn_id": conn_id,
+                **({"req_id": req_id} if isinstance(req_id, str) else {}),
+            })
             return
         if message_type == "subscribe":
             await manager.subscribe(websocket, channel_id)
         else:
             await manager.unsubscribe(websocket, channel_id)
-        await websocket.send_json({"type": "ack", "action": message_type, "channel_id": channel_id})
+        ack = {"type": "ack", "action": message_type, "channel_id": channel_id, "conn_id": conn_id}
+        if isinstance(req_id, str):
+            ack["req_id"] = req_id
+        await websocket.send_json(ack)
     elif message_type == "ping":
         await websocket.send_json({"type": "pong"})
 
@@ -81,12 +89,13 @@ async def browser_ws(
     if identity[1] != "admin":
         await websocket.close(code=4403)
         return
+    conn_id = uuid.uuid4().hex
     await manager.connect(websocket)
     try:
         while True:
             data = await websocket.receive_json()
             if isinstance(data, dict):
-                await _handle_client_message(websocket, data)
+                await _handle_client_message(websocket, data, conn_id)
     except (WebSocketDisconnect, ValueError, RuntimeError):
         pass
     finally:

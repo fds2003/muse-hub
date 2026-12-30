@@ -26,6 +26,7 @@ const previewLoading = ref(false)
 const { onCookiePaste, proxyError } = useAgentCredentialForm(museCookie, museProxyUrl)
 
 const submitting = ref(false)
+const clearLlmApiKey = ref(false)
 const errorMsg = ref('')
 const createdResult = ref<AgentCreated | null>(null)
 const dialogRoot = ref<HTMLElement | null>(null)
@@ -80,7 +81,7 @@ async function removeCurrentAgent() {
 }
 
 watch(() => [props.open, props.editingAgent], () => {
-  errorMsg.value = ''; createdResult.value = null; showDevModes.value = false; selectedPresetKey.value = ''; promptPreviewText.value = ''
+  errorMsg.value = ''; createdResult.value = null; showDevModes.value = false; selectedPresetKey.value = ''; promptPreviewText.value = ''; clearLlmApiKey.value = false
   const a = props.editingAgent
   handle.value = a?.handle ?? ''; displayName.value = a?.display_name ?? ''; role.value = a?.role || 'worker'; systemPrompt.value = a?.system_prompt || ''; transport.value = a?.transport ?? 'muse_direct'; modelId.value = a?.model_id || 'gpt-4o-mini'; llmBaseUrl.value = a?.llm_base_url || ''; llmApiKey.value = ''
   museCookie.value = ''; museProxyUrl.value = a?.muse_proxy_url || ''; museSessionId.value = a?.muse_session_id || ''; sessionMode.value = a?.session_mode || 'side_chat'; proactiveTarget.value = a?.proactive_target || 'dm'; proactiveChannelId.value = a?.proactive_channel_id ?? null; approvalPolicy.value = a?.approval_policy ?? 'manual'
@@ -100,6 +101,7 @@ async function submit() {
           model_id: modelId.value.trim() || 'default',
           llm_base_url: llmBaseUrl.value.trim() || null,
           ...(llmApiKey.value.trim() ? { llm_api_key: llmApiKey.value.trim() } : {}),
+          ...(clearLlmApiKey.value && !llmApiKey.value.trim() ? { clear_llm_api_key: true } : {}),
         } : {}),
         ...(props.editingAgent.transport === 'muse_direct' ? {
           session_mode: sessionMode.value,
@@ -251,7 +253,7 @@ async function submit() {
           <MuseDirectSessionSettings :agent-id="editingAgent?.id ?? null" :channels="channels" v-model:session-mode="sessionMode" v-model:proactive-target="proactiveTarget" v-model:proactive-channel-id="proactiveChannelId" v-model:muse-session-id="museSessionId" />
         </template>
 
-        <HostedLlmSettingsPane v-else-if="transport === 'hosted'" v-model:base-url="llmBaseUrl" v-model:api-key="llmApiKey" v-model:model-id="modelId" :has-saved-key="!!editingAgent?.has_llm_api_key" :agent-id="editingAgent?.id ?? null" />
+        <HostedLlmSettingsPane v-else-if="transport === 'hosted'" v-model:base-url="llmBaseUrl" v-model:api-key="llmApiKey" v-model:model-id="modelId" :has-saved-key="!!editingAgent?.has_llm_api_key" :saved-key-base-url="editingAgent?.llm_api_key_base_url ?? null" :clear-saved-key="clearLlmApiKey" :agent-id="editingAgent?.id ?? null" @clear-saved-key="clearLlmApiKey = !clearLlmApiKey" />
 
         <div class="space-y-1.5">
           <div class="flex items-center justify-between gap-2">

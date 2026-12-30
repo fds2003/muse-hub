@@ -4,6 +4,8 @@ import asyncio
 import base64
 import json
 import logging
+import secrets
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -12,7 +14,7 @@ from sqlalchemy import or_, select, update
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.core.exceptions import ConflictError, ForbiddenError
-from app.core.security import decrypt_secret
+from app.core import observability
 from app.models import Agent, AgentRun, AgentRunStep, ChannelMember, Message, Task
 from app.models.base import utcnow
 from app.realtime.hub import manager
@@ -74,17 +76,9 @@ def _add_step(db, run_id: int, kind: str, detail: dict) -> None:
 
 
 def _resolve_llm_config(agent: Agent) -> tuple[str, str]:
-    """Resolve one agent's endpoint and key with legacy settings fallback."""
-    base_url = (getattr(agent, "llm_base_url", None) or settings.wb2api_base_url or "").strip().rstrip("/")
-    if not base_url:
-        raise ValueError("未配置 API Base URL")
-    if not base_url.endswith("/chat/completions"):
-        base_url = f"{base_url}/chat/completions"
-    if getattr(agent, "llm_api_key_enc", None):
-        api_key = decrypt_secret(agent.llm_api_key_enc) or ""
-    else:
-        api_key = settings.wb2api_api_key or ""
-    return base_url, api_key
+    """Resolve one agent's endpoint and key through the shared credential rules."""
+    config = llm_connectivity_service.resolve_llm_config(agent)
+    return config.chat_url, config.api_key
 
 
 def _clip_text(value: object, limit: int) -> str:
@@ -190,27 +184,46 @@ def _reply_text(payload: dict) -> str:
 
 async def _call_wb2api(agent: Agent, task: Task, context: dict) -> str:
     """Call the agent's OpenAI-compatible chat-completions endpoint."""
-    url, api_key = _resolve_llm_config(agent)
+    config = llm_connectivity_service.resolve_llm_config(agent)
     headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    if config.api_key:
+        headers["Authorization"] = f"Bearer {config.api_key}"
     discussion = str(context.get("discussion_turn") or "")
-    body = {"model": agent.model_id or "default",
-            "messages": _build_messages(agent, task, context, discussion)}
-    proxy = llm_connectivity_service.resolve_llm_proxy(url, getattr(agent, "muse_proxy_url", None))
+    body = {"model": config.model, "messages": _build_messages(agent, task, context, discussion)}
     client_kwargs: dict = {"timeout": settings.wb2api_timeout_seconds}
-    if proxy:
-        client_kwargs["proxy"] = proxy
+    if config.proxy:
+        client_kwargs["proxy"] = config.proxy
     async with httpx.AsyncClient(**client_kwargs) as client:
-        response = await client.post(url, json=body, headers=headers)
+        response = await client.post(config.chat_url, json=body, headers=headers)
     if response.status_code >= 400:
         raise RuntimeError(_llm_error_for_status(response.status_code))
     return _reply_text(response.json())
 
 
+def _claim_run_row(db, run: AgentRun, agent_id: int, attempt_token: str) -> bool:
+    """Claim a queued run row with a status guard and fresh attempt identity."""
+    conditions = [AgentRun.id == run.id, AgentRun.status == "queued"]
+    if run.task_id is not None:
+        conditions.extend([AgentRun.agent_id == agent_id, AgentRun.task_id == run.task_id])
+    result = db.execute(
+        update(AgentRun).where(*conditions).values(
+            status="running", started_at=utcnow(), attempt_token=attempt_token,
+        )
+    )
+    if result.rowcount:
+        return True
+    db.rollback()
+    return False
+
+
 def _prepare_run(db, run: AgentRun, agent: Agent) -> tuple[Task, str, dict] | None:
     """Claim a task (when present), mark the run running and snapshot context."""
+    db.rollback()
+    db.refresh(run)
+    if run.status != "queued":
+        return None
     trigger = db.get(Message, run.trigger_message_id)
+    attempt_token = secrets.token_urlsafe(24)
     if run.task_id is None:
         task = SimpleNamespace(
             id=None,
@@ -220,28 +233,47 @@ def _prepare_run(db, run: AgentRun, agent: Agent) -> tuple[Task, str, dict] | No
         lease_token = ""
     else:
         try:
-            task, lease_token = task_service.claim_task(db, run.task_id, agent.id)
+            task, lease_token = task_service.claim_task(db, run.task_id, agent.id, commit=False)
         except (ConflictError, ForbiddenError):
             db.rollback()
             task_service.cancel_run_after_claim_loss(db, run.id, agent.id)
             return None
-    _ensure_member(db, run.channel_id, agent.id)
-    db.execute(update(AgentRun).where(AgentRun.id == run.id, AgentRun.status == "queued").values(
-        status="running", started_at=utcnow()))
-    agent.status = "working"
-    agent.current_task_id = task.id
-    agent.current_step = "构建上下文"
-    agent.progress = 5
-    thread_id = trigger.thread_id if trigger is not None else None
-    context = context_service.get_context(db, run.channel_id, thread_id)
-    context["trigger_message_id"] = run.trigger_message_id
-    context["trigger_attachments"] = list((trigger.meta or {}).get("attachments") or []) if trigger else []
-    if run.trigger_type == "discuss":
-        context["discussion_turn"] = discussion_service.build_turn_block(db, run, trigger)
-    _add_step(db, run.id, "context", {"channel_id": run.channel_id, "tier1": len(context["tier1"]),
-                                      "tier2": len(context["tier2"]), "tier3": len(context["tier3"])})
-    db.commit()
+    try:
+        if not _claim_run_row(db, run, agent.id, attempt_token):
+            return None
+        # Persist the claim before building context so a later prepare failure
+        # is attributed to this concrete attempt (and failed), not re-queued.
+        db.commit()
+        db.refresh(run)
+        _ensure_member(db, run.channel_id, agent.id)
+        agent.status = "working"
+        agent.current_task_id = task.id
+        agent.current_step = "构建上下文"
+        agent.progress = 5
+        thread_id = trigger.thread_id if trigger is not None else None
+        context = context_service.get_context(db, run.channel_id, thread_id)
+        context["trigger_message_id"] = run.trigger_message_id
+        context["trigger_attachments"] = list((trigger.meta or {}).get("attachments") or []) if trigger else []
+        if run.trigger_type == "discuss":
+            context["discussion_turn"] = discussion_service.build_turn_block(db, run, trigger)
+        _add_step(db, run.id, "context", {
+            "channel_id": run.channel_id, "tier1": len(context["tier1"]),
+            "tier2": len(context["tier2"]), "tier3": len(context["tier3"]),
+        })
+        db.commit()
+        db.refresh(run)
+    except Exception:
+        db.rollback()
+        raise
     return task, lease_token, context
+
+
+async def _safe_broadcast(coro) -> None:
+    """Best-effort realtime broadcast after a committed transition."""
+    try:
+        await coro
+    except Exception:  # noqa: BLE001 - websocket failures must not undo committed state
+        logger.warning("hosted broadcast failed", exc_info=True)
 
 
 async def _broadcast_status(db, agent: Agent, task: Task, run: AgentRun) -> None:
@@ -256,58 +288,130 @@ async def _broadcast_status(db, agent: Agent, task: Task, run: AgentRun) -> None
     await manager.broadcast(run.channel_id, "agent.run", task_service.run_to_dict(run))
 
 
-async def _finish_success(db, run: AgentRun, agent: Agent, task: Task, lease_token: str, reply: str) -> None:
-    """Post the agent reply and close the task, when the run has one."""
-    if task.id is not None:
-        task.progress = 80
-        task.current_step = "正在发布回复"
-    agent.progress = 80
-    agent.current_step = "正在发布回复"
-    _add_step(db, run.id, "progress", {"progress": 80, "current_step": "正在发布回复"})
-    db.commit()
-    message, result = bridge_service.post_message(
-        db, agent, run.channel_id, AgentMessageIn(content=reply, task_id=task.id), run_id=run.id
+def _validate_finish(db, run: AgentRun, task: Task, lease_token: str, attempt_token: str | None) -> None:
+    """Verify the attempt identity and unexpired task lease before writing a reply."""
+    db.rollback()
+    db.refresh(run)
+    if attempt_token is None or run.status != "running" or run.attempt_token != attempt_token:
+        raise ConflictError("run attempt is stale")
+    if task.id is None:
+        return
+    valid = db.scalar(select(Task.id).where(
+        Task.id == task.id, Task.status == "running", Task.lease_token == lease_token,
+        Task.lease_expires_at.is_not(None), Task.lease_expires_at > utcnow(),
+    ))
+    if valid is None:
+        raise ConflictError("task lease expired or invalid")
+
+
+def _commit_success(
+    db, run: AgentRun, agent: Agent, task: Task, lease_token: str, reply: str,
+    attempt_token: str | None,
+) -> tuple[Message, dict, dict | None]:
+    """Persist reply, run, task, agent state and downstream wake in one transaction."""
+    try:
+        _validate_finish(db, run, task, lease_token, attempt_token)
+        if task.id is not None:
+            task.progress = 80
+            task.current_step = "正在发布回复"
+        agent.progress = 80
+        agent.current_step = "正在发布回复"
+        _add_step(db, run.id, "progress", {"progress": 80, "current_step": "正在发布回复"})
+        message, result = bridge_service.post_message(
+            db, agent, run.channel_id, AgentMessageIn(content=reply, task_id=task.id),
+            run_id=run.id, commit=False, attempt_token=attempt_token,
+        )
+        completed = None
+        if task.id is not None:
+            payload = TaskCompleteIn(lease_token=lease_token, status="done", result_summary=reply[:2000])
+            completed = bridge_service.complete_task(
+                db, task.id, agent, payload, commit=False, run_id=run.id, attempt_token=attempt_token,
+            )
+        else:
+            agent.status = "idle"
+            agent.current_task_id = None
+            agent.current_step = "回复完成"
+            agent.progress = 100
+        _add_step(db, run.id, "message", {"message_id": message.id})
+        db.commit()
+        db.refresh(run)
+        if task.id is not None:
+            db.refresh(task)
+        return message, result, completed
+    except Exception:
+        db.rollback()
+        raise
+
+
+async def _finish_success(
+    db, run: AgentRun, agent: Agent, task: Task, lease_token: str, reply: str,
+    attempt_token: str | None = None,
+):
+    """Post the agent reply and close the task, broadcasting only after commit."""
+    message, result, completed = _commit_success(
+        db, run, agent, task, lease_token, reply, attempt_token
     )
-    await bridge_service.broadcast_message_result(db, message, result)
-    if run.trigger_type == "discuss":
-        discussion_service.finalize_discussion(db, run, agent, message)
-    completed = None
-    if task.id is not None:
-        payload = TaskCompleteIn(lease_token=lease_token, status="done", result_summary=reply[:2000])
-        completed = bridge_service.complete_task(db, task.id, agent, payload)
-    else:
-        agent.status = "idle"
-        agent.current_task_id = None
-        agent.current_step = "回复完成"
-        agent.progress = 100
-    _add_step(db, run.id, "message", {"message_id": message.id})
-    db.commit()
-    await _broadcast_status(db, agent, task, run)
+    await _safe_broadcast(bridge_service.broadcast_message_result(db, message, result))
+    await _safe_broadcast(_broadcast_status(db, agent, task, run))
     return completed
 
 
 async def process_run(run_id: int, agent_id: int) -> None:
     """Process one queued hosted run end to end."""
+    started_at = time.perf_counter()
+    outcome = "ok"
     with SessionLocal() as db:
         run = db.get(AgentRun, run_id)
         agent = db.get(Agent, agent_id)
         if run is None or agent is None or run.status != "queued":
             return
+        attempt_token = None
+        lease_token = ""
         try:
             prepared = _prepare_run(db, run, agent)
             if prepared is None:
                 return
             task, lease_token, context = prepared
+            attempt_token = run.attempt_token
             trigger = db.get(Message, run.trigger_message_id)
             discussion = discussion_service.build_turn_block(db, run, trigger)
             if discussion:
                 context = {**context, "discussion_turn": discussion}
-            reply = await _call_wb2api(agent, task, context)
-            await _finish_success(db, run, agent, task, lease_token, reply)
+            upstream_started = time.perf_counter()
+            try:
+                reply = await _call_wb2api(agent, task, context)
+            except Exception:
+                observability.record("hosted.upstream", time.perf_counter() - upstream_started,
+                                     result="error", run_id=run_id)
+                raise
+            observability.record("hosted.upstream", time.perf_counter() - upstream_started,
+                                 run_id=run_id)
+            db.rollback()
+            await _finish_success(db, run, agent, task, lease_token, reply, attempt_token)
         except Exception as error:
+            outcome = "error"
             db.rollback()
             logger.exception("hosted run %s failed: %s", run_id, error)
-            await _fail_run(db, run_id, agent_id, str(error))
+            token, effective_lease = attempt_token, lease_token
+            if token is None:
+                # The failure happened during _prepare_run after the claim was
+                # committed: recover the attempt identity so we fail this run
+                # (and its task) instead of silently re-queueing forever.
+                db.refresh(run)
+                if run.status == "running" and run.attempt_token:
+                    token = run.attempt_token
+                    if run.task_id is not None:
+                        task_row = db.get(Task, run.task_id)
+                        if task_row is not None:
+                            effective_lease = task_row.lease_token
+            if token is not None:
+                await _fail_run(
+                    db, run_id, agent_id, str(error),
+                    attempt_token=token, lease_token=effective_lease,
+                )
+        finally:
+            observability.record("run.total", time.perf_counter() - started_at,
+                                 result=outcome, run_id=run_id)
 
 
 async def _post_failure_notice(db, run: AgentRun, agent: Agent, detail: str) -> None:
@@ -328,45 +432,81 @@ async def _post_failure_notice(db, run: AgentRun, agent: Agent, detail: str) -> 
     db.add(notice)
     db.commit()
     db.refresh(notice)
-    await manager.broadcast(run.channel_id, "message.created", {
+    await _safe_broadcast(manager.broadcast(run.channel_id, "message.created", {
         "id": notice.id, "channel_id": notice.channel_id, "sender_type": "system",
         "sender_id": None, "sender_name": "system", "msg_type": "system",
         "content": notice.content, "mentions": [], "meta": meta,
         "hop_count": notice.hop_count, "created_at": notice.created_at.isoformat(),
-    })
+    }))
 
 
-async def _fail_run(db, run_id: int, agent_id: int, detail: str) -> None:
-    """Mark a failed hosted run and its task failed, broadcasting recovery and retry notice."""
+def _fail_task_if_owned(db, run: AgentRun, lease_token: str | None, detail: str) -> Task | None:
+    """Fail the linked task only when this attempt still owns its lease."""
+    if not run.task_id:
+        return None
+    task = db.get(Task, run.task_id)
+    if task is None or task.status != "running":
+        return task
+    if lease_token is not None and task.lease_token != lease_token:
+        return task
+    conditions = [Task.id == task.id, Task.status == "running"]
+    if lease_token is not None:
+        conditions.append(Task.lease_token == lease_token)
+    result = db.execute(
+        update(Task).where(*conditions).values(
+            status="failed", error_detail=detail[:2000], lease_token=None,
+            lease_expires_at=None, updated_at=utcnow(),
+        ).execution_options(synchronize_session=False)
+    )
+    if result.rowcount:
+        db.refresh(task)
+    return task
+
+
+async def _broadcast_failure(db, run: AgentRun, agent: Agent, task: Task | None) -> None:
+    """Broadcast failure state best-effort after the failure transaction commits."""
+    if task is not None:
+        await _safe_broadcast(
+            manager.broadcast(task.channel_id, "task.updated", task_service.task_to_dict(task))
+        )
+    await _safe_broadcast(manager.broadcast(run.channel_id, "agent.status", {
+        "agent_id": agent.id, "handle": agent.handle, "status": agent.status,
+        "current_task_id": agent.current_task_id, "current_step": agent.current_step,
+        "progress": agent.progress,
+    }))
+    await _safe_broadcast(manager.broadcast(run.channel_id, "agent.run", task_service.run_to_dict(run)))
+
+
+async def _fail_run(
+    db, run_id: int, agent_id: int, detail: str, *,
+    attempt_token: str | None = None, lease_token: str | None = None,
+) -> None:
+    """Mark only this attempt failed, then broadcast and notify after commit."""
     run = db.get(AgentRun, run_id)
     agent = db.get(Agent, agent_id)
     if run is None or agent is None:
         return
-    if run.task_id:
-        try:
-            task = task_service.get_task(db, run.task_id)
-            if task.status == "running":
-                task_service.cas_task_transition(
-                    db, task.id, "running", "failed",
-                    error_detail=detail[:2000], lease_token=None, lease_expires_at=None,
-                )
-        except Exception:
-            pass
-    db.execute(update(AgentRun).where(AgentRun.id == run.id).values(
-        status="failed", finished_at=utcnow(), error_detail=detail[:2000]))
-    agent.status = "idle"
-    agent.current_task_id = None
-    agent.current_step = "执行失败"
+    conditions = [AgentRun.id == run.id, AgentRun.status == "running"]
+    if attempt_token is not None:
+        conditions.append(AgentRun.attempt_token == attempt_token)
+    result = db.execute(
+        update(AgentRun).where(*conditions).values(
+            status="failed", finished_at=utcnow(), error_detail=detail[:2000],
+            attempt_token=None,
+        )
+    )
+    if result.rowcount == 0:
+        db.rollback()
+        return
+    task = _fail_task_if_owned(db, run, lease_token, detail)
+    if agent.current_task_id in (None, run.task_id):
+        agent.status = "idle"
+        agent.current_task_id = None
+        agent.current_step = "执行失败"
+        agent.progress = 0
     db.commit()
-    if run.task_id:
-        task = db.get(Task, run.task_id)
-        if task is not None:
-            await manager.broadcast(task.channel_id, "task.updated", task_service.task_to_dict(task))
-    await manager.broadcast(run.channel_id, "agent.status", {
-        "agent_id": agent.id, "handle": agent.handle, "status": "idle",
-        "current_task_id": None, "current_step": "执行失败", "progress": 0,
-    })
-    await manager.broadcast(run.channel_id, "agent.run", task_service.run_to_dict(run))
+    db.refresh(run)
+    await _broadcast_failure(db, run, agent, task)
     await _post_failure_notice(db, run, agent, detail)
 
 

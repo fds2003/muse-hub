@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import uuid
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.core.config import BACKEND_DIR, settings
 from app.core.db import SessionLocal, init_db
+from app.core import observability
 from app.core.exceptions import register_exception_handlers
 from app.core.security_headers import SecurityHeadersMiddleware
 from app.routes import (
@@ -165,6 +167,18 @@ def create_app() -> FastAPI:
     )
     application.add_middleware(SecurityHeadersMiddleware)
     register_exception_handlers(application)
+
+    @application.middleware("http")
+    async def request_id_middleware(request, call_next):
+        request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
+        token = observability.set_request_id(request_id)
+        try:
+            response = await call_next(request)
+        finally:
+            observability.reset_request_id(token)
+        response.headers["X-Request-ID"] = request_id
+        return response
+
     _register_routers(application)
     _mount_frontend(application)
     return application

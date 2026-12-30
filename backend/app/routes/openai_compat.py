@@ -92,11 +92,9 @@ def _online_query():
 
 
 def _hosted_query():
-    """Build the query for configured, non-offline hosted agents."""
+    """Build the query for non-offline hosted agents."""
     return select(Agent).where(
         Agent.transport == "hosted",
-        Agent.llm_base_url.is_not(None),
-        Agent.llm_base_url != "",
         Agent.status != "offline",
     )
 
@@ -190,13 +188,11 @@ def _select_agent(db: Session, model: str) -> Agent:
 
 
 def _hosted_agent(db: Session, model: str) -> Agent | None:
-    """Resolve muse:<handle> when it belongs to a configured hosted agent."""
+    """Resolve muse:<handle> when it belongs to a hosted agent."""
     requested = (model or "").strip()
     if not requested.startswith("muse:") or len(requested) <= 5:
         return None
-    return db.scalar(
-        _hosted_query().where(Agent.handle == requested[5:].strip())
-    )
+    return db.scalar(_hosted_query().where(Agent.handle == requested[5:].strip()))
 
 
 def _content_text(content: Any) -> str:
@@ -279,7 +275,10 @@ def list_models(
     _require_key(db, credentials)
     created = int(time.time())
     agents = db.scalars(_online_query().order_by(Agent.id.asc())).all()
-    hosted = db.scalars(_hosted_query().order_by(Agent.id.asc())).all()
+    hosted = [
+        agent for agent in db.scalars(_hosted_query().order_by(Agent.id.asc())).all()
+        if llm_connectivity_service.llm_config_available(agent)
+    ]
     rows = [_model_row("muse-pool", created)]
     rows.extend(_model_row(f"muse:{agent.handle}", created) for agent in agents)
     rows.extend(_model_row(f"muse:{agent.handle}", created) for agent in hosted)
@@ -311,23 +310,27 @@ async def _reply_text(agent: Agent, prompt: str) -> str:
 def _hosted_request_settings(agent: Agent) -> tuple[str, dict, dict]:
     """Resolve hosted URL, auth headers and HTTP client options without leaking secrets."""
     try:
-        url, api_key = hosted_runner._resolve_llm_config(agent)
+        config = llm_connectivity_service.resolve_llm_config(agent)
     except ValueError as exc:
         raise AppError(str(exc), status_code=503) from exc
     headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    proxy = llm_connectivity_service.resolve_llm_proxy(url, getattr(agent, "muse_proxy_url", None))
+    if config.api_key:
+        headers["Authorization"] = f"Bearer {config.api_key}"
     client_kwargs: dict = {"timeout": settings.wb2api_timeout_seconds}
-    if proxy:
-        client_kwargs["proxy"] = proxy
-    return url, headers, client_kwargs
+    if config.proxy:
+        client_kwargs["proxy"] = config.proxy
+    return config.chat_url, headers, client_kwargs
+
+
+def _hosted_model(agent: Agent) -> str:
+    """Return the effective model id used by both calls and config resolution."""
+    return (agent.model_id or "default").strip() or "default"
 
 
 def _hosted_body(agent: Agent, messages: list[ChatMessage], options: dict | None = None) -> dict:
     """Build an upstream chat-completions body with safe passthrough fields."""
     body = {
-        "model": agent.model_id or "default",
+        "model": _hosted_model(agent),
         "messages": [message.model_dump(exclude_none=True) for message in messages],
     }
     body.update(options or {})
@@ -370,9 +373,10 @@ def _stream_delta(payload: dict) -> list[str]:
 
 async def _iter_hosted_stream(
     agent: Agent, messages: list[ChatMessage], options: dict | None,
+    request_settings: tuple[str, dict, dict] | None = None,
 ) -> AsyncIterator[str]:
     """Yield live SSE text deltas from a hosted OpenAI-compatible endpoint."""
-    url, headers, client_kwargs = _hosted_request_settings(agent)
+    url, headers, client_kwargs = request_settings or _hosted_request_settings(agent)
     body = {**_hosted_body(agent, messages, options), "stream": True}
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
@@ -401,15 +405,28 @@ async def _iter_hosted_stream(
 
 async def _stream_hosted_completion(
     model: str, agent: Agent, messages: list[ChatMessage], options: dict | None,
+    request_settings: tuple[str, dict, dict] | None = None,
 ) -> AsyncIterator[str]:
     """Relay hosted deltas as OpenAI chat.completion.chunk SSE frames."""
     completion_id = "chatcmpl-" + uuid.uuid4().hex
     created = int(time.time())
     yield _sse(_chunk(completion_id, created, model, {"role": "assistant", "content": ""}))
-    async for text in _iter_hosted_stream(agent, messages, options):
-        yield _sse(_chunk(completion_id, created, model, {"content": text}))
+    try:
+        async for text in _iter_hosted_stream(agent, messages, options, request_settings):
+            yield _sse(_chunk(completion_id, created, model, {"content": text}))
+    except AppError as exc:
+        yield _sse({"error": {"message": str(exc.detail), "type": "upstream_error"}})
+        return
     yield _sse(_chunk(completion_id, created, model, {}, "stop"))
     yield "data: [DONE]\n\n"
+
+
+def _usage_prompt(messages: list[ChatMessage]) -> str:
+    """Estimate usage without rejecting hosted image-only conversations."""
+    try:
+        return _build_prompt(messages)
+    except AppError:
+        return "image"
 
 
 @router.post("/chat/completions")
@@ -420,16 +437,19 @@ async def chat_completions(
 ) -> Any:
     """Route an OpenAI chat request to one Muse member or the pool."""
     _require_key(db, credentials)
-    prompt = _build_prompt(payload.messages)
     hosted = _hosted_agent(db, payload.model)
     options = _completion_options(payload)
-    if payload.stream and hosted is not None:
+    if hosted is not None and payload.stream:
+        request_settings = _hosted_request_settings(hosted)
         return StreamingResponse(
-            _stream_hosted_completion(payload.model, hosted, payload.messages, options),
+            _stream_hosted_completion(payload.model, hosted, payload.messages, options, request_settings),
             media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
-    text = await (_call_hosted_llm(hosted, payload.messages, options) if hosted is not None
-                  else _reply_for_model(db, payload.model, prompt))
+    if hosted is not None:
+        text = await _call_hosted_llm(hosted, payload.messages, options)
+        return _completion_payload(payload.model, text, _usage_prompt(payload.messages))
+    prompt = _build_prompt(payload.messages)
+    text = await _reply_for_model(db, payload.model, prompt)
     if payload.stream:
         return StreamingResponse(
             _stream_text(payload.model, text), media_type="text/event-stream",

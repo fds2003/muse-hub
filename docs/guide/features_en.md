@@ -72,7 +72,7 @@ Muse Hub addresses these problems in one lightweight self-hosted app: multi-acco
 
 ### 7. Complete feature map (the six sections above are only the main course)
 
-The repository contains 119 Vue components and 38 backend route modules. Beyond those six areas it includes:
+Beyond those six areas, the workspace also includes (component and route counts are intentionally not hard-coded):
 
 - **Roles and playbooks**: role library, role-card creator, `.role.md` (`muse.role/v1`) role-card import/export, Playbook steps (multi-step chains, `required_tags`, `review_mode`), and the playbook launcher.
 - **Subagents and browser tasks**: subagent status panel, remote browser tasks (lease, heartbeat, takeover, clipboard), and VM file search.
@@ -83,6 +83,24 @@ The repository contains 119 Vue components and 38 backend route modules. Beyond 
 - **Goals and automation**: goal suggestions, native goals, scheduled tasks, channel schedules, Soul proposals, and the ⌘K command palette.
 - **Sessions and history**: cloud session list/detail, workspace history, channel files, and channel memory.
 - **Open protocols**: OpenAI-compatible `/v1`, MCP server, HTTP bridge, Agent invite center, and quota center.
+
+---
+
+## First Message and Minimum Setup
+
+Complete the minimum setup for your transport before sending the first message. Entry points: **Settings** (sidebar/top-right) and **Fleet → Add Agent**.
+
+| Transport | Minimum setup | Connection / handshake entry |
+| --- | --- | --- |
+| Hosted | Model ID; optionally the LLM Base URL and API Key. Without overrides the instance `WB2API_BASE_URL` / `WB2API_API_KEY` are used, and a saved key is only sent to its bound endpoint — changing the URL requires re-entering or explicitly clearing the key. `ENABLE_HOSTED_RUNNER=true` (default). | Inline connection test in the Add Agent form (`POST /api/agents/test-llm`); a 2xx response without a valid reply is treated as failure. |
+| Direct (Muse) | `ENABLE_MUSE_DIRECT_RUNNER=true`; sign in with Cloud Login or provide a cookie, plus `MUSE_DEFAULT_PROXY` or a per-member proxy when needed. | Add Agent → Muse Direct → Cloud Login; re-authenticate from Fleet when the cookie expires. |
+| External (MCP / HTTP) | Copy the one-time bootstrap prompt after creating the External agent and call `POST /api/agent-bridge/handshake` from the external agent. | Handshake prompt card and handshake status shown after creation. |
+
+After adding an agent to a channel, the send receipt distinguishes three states:
+
+- **Dispatched**: `triggered_agent_ids` is non-empty; the message is saved and queued for the agent;
+- **Saved, not dispatched (no executor)**: the message is saved but no agent can take it (not configured, not handshaken, or unavailable); the UI hints and offers the **Configure / test connection** entry;
+- **Saved, not dispatched by design**: the channel is muted or reached `max_hops`; the UI reports saved only and does not treat it as an error.
 
 ---
 
@@ -220,6 +238,5 @@ The frontend, backend, and multi-agent scheduling architecture were written inde
 ## Docs and License
 
 - [Docs index](../README.md) · [Changelog](../../CHANGELOG.md) · [Contributing](../../CONTRIBUTING.md) · [Security](../../SECURITY.md)
-- [Architecture and protocol](../01-architecture-and-protocol.md) · [Schema and API contract](../02-schema-and-api-contract.md) · [Task coordinator design review](../internal/03-task-coordinator-review.md)
 - This project uses the [MIT License](../../LICENSE).
 - Issues and pull requests are welcome.

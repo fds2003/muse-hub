@@ -28,11 +28,14 @@ def require(condition: bool, message: str) -> None:
 class Smoke:
     """Table-driven HTTP smoke runner with optional local app internals."""
 
-    def __init__(self, client: Any, local: bool, username: str, password: str) -> None:
+    def __init__(
+        self, client: Any, local: bool, username: str, password: str, strict: bool = False
+    ) -> None:
         self.client = client
         self.local = local
         self.username = username
         self.password = password
+        self.strict = strict
         self.token = ""
         self.agent_id: int | None = None
         self.channels: list[int] = []
@@ -188,4 +191,4 @@ class Smoke:
         skipped = sum(1 for row in self.rows if row[1] == "SKIP")
         failed = sum(1 for row in self.rows if row[1] == "FAIL")
         print(f"\n{passed} passed, {failed} failed, {skipped} skipped")
-        return 1 if failed else 0
+        return 1 if failed or (self.strict and skipped) else 0

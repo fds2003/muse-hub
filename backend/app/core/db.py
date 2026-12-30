@@ -87,8 +87,15 @@ def _migrate_v2_columns(connection) -> None:
     _ensure_column(connection, "agents", "quota_checked_at", "DATETIME")
     _ensure_column(connection, "agents", "llm_base_url", "VARCHAR(512)")
     _ensure_column(connection, "agents", "llm_api_key_enc", "TEXT")
+    _ensure_column(connection, "agents", "llm_api_key_base_url", "VARCHAR(512)")
+    connection.execute(text(
+        "UPDATE agents SET llm_api_key_base_url = llm_base_url "
+        "WHERE llm_api_key_enc IS NOT NULL AND llm_api_key_base_url IS NULL "
+        "AND llm_base_url IS NOT NULL AND TRIM(llm_base_url) != ''"
+    ))
     _ensure_column(connection, "channel_members", "meta_session_id", "TEXT")
     _ensure_column(connection, "channel_members", "last_read_message_id", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(connection, "agent_runs", "attempt_token", "VARCHAR(64)")
 
 
 def _migrate_task_contract_columns(connection) -> None:
@@ -111,9 +118,10 @@ def _migrate_task_contract_columns(connection) -> None:
     ))
 
 
-def _migrate_messages_msg_type_check() -> None:
+def _migrate_messages_msg_type_check(target_engine=None) -> None:
     """Rebuild legacy v1 messages table when ck_messages_msg_type lacks secret_receipt."""
-    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+    active_engine = target_engine or engine
+    with active_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
         ddl = conn.execute(text("SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'")).scalar()
         if not ddl or "'approval', 'system', 'secret_receipt'" in ddl or "ck_messages_msg_type" not in ddl:
             return
@@ -216,12 +224,13 @@ def _create_v11_tables(connection) -> None:
         connection.execute(text(statement))
 
 
-def init_db() -> None:
+def init_db(target_engine=None) -> None:
     """Create every table declared by the ORM models and migrate old databases."""
     import app.models  # noqa: F401  (registers all mappers)
 
-    Base.metadata.create_all(bind=engine)
-    with engine.begin() as connection:
+    active_engine = target_engine or engine
+    Base.metadata.create_all(bind=active_engine)
+    with active_engine.begin() as connection:
         connection.execute(text(
             "CREATE TABLE IF NOT EXISTS app_settings ("
             "key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at DATETIME NOT NULL)"
@@ -229,4 +238,4 @@ def init_db() -> None:
         _migrate_v2_columns(connection)
         _migrate_task_contract_columns(connection)
         _create_v11_tables(connection)
-    _migrate_messages_msg_type_check()
+    _migrate_messages_msg_type_check(active_engine)

@@ -1,5 +1,6 @@
 """Application settings loaded from environment variables / .env."""
 
+import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -7,7 +8,8 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
-ENV_FILE = BACKEND_DIR / ".env"
+_env_file_override = os.environ.get("MUSE_ENV_FILE")
+ENV_FILE = Path(_env_file_override) if _env_file_override else BACKEND_DIR / ".env"
 
 
 class Settings(BaseSettings):

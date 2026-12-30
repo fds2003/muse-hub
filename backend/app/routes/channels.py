@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from types import SimpleNamespace
 from urllib.parse import quote
 
@@ -12,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.core.db import get_db
 from app.core.exceptions import NotFoundError
+from app.core import observability
 from app.models import Agent, AgentRun, ChannelMember, Message, User
 from app.realtime.hub import manager
 from app.routes.deps import bearer_scheme, require_admin
@@ -144,7 +146,9 @@ async def create_message(
 ) -> dict:
     """Post a human message and route it through mentions/DM/discuss logic."""
     channel = channel_service.get_channel(db, channel_id)
+    commit_started = time.perf_counter()
     message, result = router_service.post_human_message(db, channel, user, payload)
+    observability.record("message.commit", time.perf_counter() - commit_started)
     context_service.maybe_compress_thread(db, channel.id, message.thread_id)
     data = MessageCreated(
         **MessageOut.model_validate(message).model_dump(),
@@ -152,7 +156,9 @@ async def create_message(
         routing_strategy=result["routing_strategy"],
         hop_limit_reached=result["hop_limit_reached"],
     )
+    notify_started = time.perf_counter()
     await bridge_service.broadcast_message_result(db, message, result)
+    observability.record("message.notify", time.perf_counter() - notify_started)
     return {"data": data}
 
 

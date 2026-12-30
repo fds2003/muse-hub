@@ -74,7 +74,7 @@ Muse Hub 围绕以上问题做了完整的工程化封装，将多号运维、�
 
 ### 7. 全功能地图（上面六章只是主菜）
 
-仓库已经有 119 个 Vue 组件、38 个后端路由模块。除了以上六大块，还内置：
+仓库持续加入多种能力，除以上六大块，还内置：
 
 - **角色与剧本**：角色库、角色卡创建器、`.role.md`（`muse.role/v1`）角色卡导入导出、Playbook 剧本（多步任务链、`required_tags`、`review_mode`）、剧本启动台。
 - **子代理与浏览器任务**：子代理状态面板（subagents）、远程浏览器任务（租约、心跳、接管、剪贴板）、VM 文件库搜索。
@@ -85,6 +85,24 @@ Muse Hub 围绕以上问题做了完整的工程化封装，将多号运维、�
 - **目标与自动化**：目标建议 / 原生目标、定时任务、频道日程、Soul 提案、⌘K 命令面板。
 - **会话与历史**：云端会话列表 / 详情、工作区历史、频道文件、频道记忆。
 - **开放协议**：OpenAI-compatible `/v1`、MCP server、HTTP bridge、Agent 邀请中心、额度中心。
+
+---
+
+## 首条消息与最低配置
+
+发送第一条消息前，按接入方式完成最低配置。配置入口：右上角/侧边栏 **系统设置** 与 **Fleet → Add Agent**。
+
+| 接入 | 最低配置 | 连接/握手入口 |
+| --- | --- | --- |
+| Hosted | 模型 ID；可选填 LLM Base URL 与 API Key。不填时回退到实例级 `WB2API_BASE_URL` / `WB2API_API_KEY`；已保存的 Key 只会发送到绑定的地址，切换地址后需重新填写或显式清除。`ENABLE_HOSTED_RUNNER=true`（默认开启）。 | Add Agent 表单内的连接测试（`POST /api/agents/test-llm`）；2xx 但没有有效回复视为失败。 |
+| Direct（Muse） | `ENABLE_MUSE_DIRECT_RUNNER=true`；用 Cloud Login 获取 Cookie 或手动填写，需要时配置 `MUSE_DEFAULT_PROXY` 或成员独立代理。 | Add Agent → Muse Direct → Cloud Login；Cookie 失效时在 Fleet 中重新登录。 |
+| External（MCP / HTTP） | 创建 External Agent 后复制一次性握手提示词，由外部 Agent 调用 `POST /api/agent-bridge/handshake` 完成握手。 | Add Agent 创建完成后的握手提示词卡片与握手状态。 |
+
+加入频道后发送第一条消息，发送回执会区分三种状态：
+
+- **已派发**：`triggered_agent_ids` 非空，消息已保存并进入 Agent 执行队列；
+- **已保存、未派发（无人可用）**：消息已保存但没有可接手 Agent（未配置、未握手或不可用），界面提示并提供「配置 / 测试连接」入口；
+- **已保存、按设计不派发**：频道静音或达到 `max_hops`，界面仅提示已保存，不按错误处理。
 
 ---
 
@@ -225,6 +243,5 @@ npm run build
 ## 文档与许可
 
 - [文档索引](../README.md) · [更新日志](../../CHANGELOG.md) · [开发与验证](../../CONTRIBUTING.md) · [安全策略](../../SECURITY.md)
-- [架构与协议](../01-architecture-and-protocol.md) · [数据表与接口契约](../02-schema-and-api-contract.md) · [任务协调器设计审查](../internal/03-task-coordinator-review.md)
 - 本项目采用 [MIT License](../../LICENSE)。
 - 遇到问题或有建议，欢迎提交 Issue 或 Pull Request。
