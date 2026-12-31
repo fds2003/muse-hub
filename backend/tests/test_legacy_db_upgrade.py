@@ -174,6 +174,7 @@ def _assert_upgraded(path: Path, engine) -> None:
     assert _scalar(path, "SELECT COUNT(*) FROM agent_runs") == 1
     assert "secret_receipt" in _table_sql(path, "messages")
     assert "meta_json" in _table_sql(path, "messages")
+    assert "muse_node" in _table_sql(path, "agents")
     assert {"ix_messages_channel_id_id", "ix_messages_thread_id"} <= _index_names(path, "messages")
     assert "ux_tasks_idempotency" in _index_names(path, "tasks")
     assert "ix_tasks_channel_id_status" in _index_names(path, "tasks")

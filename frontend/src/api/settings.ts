@@ -14,6 +14,10 @@ export const settingsApi = {
     }),
   rotateApiKey: () =>
     apiRequest<{ openai_api_key: string; token_type: string }>('/api/settings/rotate-api-key', { method: 'POST' }),
+  mihomoNodes: () =>
+    apiRequest<{ group: string; nodes: string[]; current: string; configured: boolean; error: string }>(
+      '/api/settings/mihomo-nodes',
+    ),
   testWebhook: () =>
     apiRequest<{ delivered: boolean; event_type: string }>('/api/settings/test-webhook', { method: 'POST' }),
   checkNetwork: (proxyUrl?: string) =>

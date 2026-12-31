@@ -1,6 +1,7 @@
 """Gateway session, proxy isolation and warm-pool transport for Meta Muse."""
 
 import contextlib
+import logging
 import os
 import threading
 import time
@@ -13,6 +14,8 @@ from app.services.muse_direct.constants import GW_TTL_SECONDS, NO_PROXY_KEYS, PR
 from app.services.muse_direct.cookies import normalize_cookies
 from app.services.muse_direct.errors import MuseAuthError, MuseDirectError
 from app.services.muse_direct.state import _GW_POOL, _POOL_LOCK, PROXY_LOCK
+
+logger = logging.getLogger("muse.transport")
 
 
 _CLOSED_ERROR_NAMES = {"WebSocketClosed", "WebSocketError", "WebSocketProtocolError"}
@@ -69,14 +72,35 @@ def _translate(error: Exception) -> None:
         raise MuseAuthError("Muse 登录已失效，请更新 Cookie") from error
     raise MuseDirectError(f"Meta Muse 通信失败：{_friendly_error(error)}") from error
 
-def _open_gateway(cookies: str, proxy: str) -> Any:
+def _switch_node(node: str | None) -> None:
+    """Switch the Mihomo selector to ``node`` before opening a Gateway.
+
+    Best-effort：节点切换失败时降级为当前出口（记录告警），不阻塞建连。
+    ``node`` 为空或未配置 ``MIHOMO_CONTROLLER_URL`` 时直接跳过。
+    """
+    if not node or not settings.mihomo_controller_url:
+        return
+    try:
+        from app.services import mihomo_service
+
+        client = mihomo_service.MihomoClient(
+            base_url=settings.mihomo_controller_url,
+            secret=settings.mihomo_controller_secret,
+        )
+        client.switch_node(settings.mihomo_proxy_group, node)
+    except Exception as error:  # noqa: BLE001 - node switch is best-effort
+        logger.warning("Mihomo 节点切换失败（%s）：%s", node, error)
+
+
+def _open_gateway(cookies: str, proxy: str, node: str = "") -> Any:
     """Create one fresh authenticated muse-cli Gateway under the account proxy."""
     with _proxy_environment(proxy):
+        _switch_node(node)
         from muse_cli.gateway import Gateway
 
         return Gateway(cookies)
 
-def _acquire_pooled(key: tuple, cookies: str, proxy: str) -> tuple[threading.Lock, Any]:
+def _acquire_pooled(key: tuple, cookies: str, proxy: str, node: str = "") -> tuple[threading.Lock, Any]:
     """Return a warm Gateway for key or open a fresh one when missing/expired."""
     now = time.time()
     with _POOL_LOCK:
@@ -87,7 +111,7 @@ def _acquire_pooled(key: tuple, cookies: str, proxy: str) -> tuple[threading.Loc
             _GW_POOL.pop(key, None)
             with contextlib.suppress(Exception):
                 entry[1].close()
-    gw = _open_gateway(cookies, proxy)
+    gw = _open_gateway(cookies, proxy, node)
     lock = threading.Lock()
     with _POOL_LOCK:
         _GW_POOL[key] = (lock, gw, time.time())
@@ -134,11 +158,12 @@ def _session(agent, slot: str = "approval", use_pool: bool = True) -> Iterator[A
     except ValueError as error:
         raise MuseAuthError("Muse Cookie 密文无法解密") from error
     proxy = getattr(agent, "muse_proxy_url", None) or _default_proxy() or settings.muse_default_proxy
+    node = getattr(agent, "muse_node", None) or ""
     agent_id = getattr(agent, "id", None)
     if not use_pool or agent_id is None:
         gateway = None
         try:
-            gateway = _open_gateway(cookies, proxy)
+            gateway = _open_gateway(cookies, proxy, node)
             yield gateway
         except MuseDirectError:
             raise
@@ -149,9 +174,9 @@ def _session(agent, slot: str = "approval", use_pool: bool = True) -> Iterator[A
                 with contextlib.suppress(Exception):
                     gateway.close()
         return
-    key = (agent_id, slot, agent.muse_cookie_enc, proxy)
+    key = (agent_id, slot, agent.muse_cookie_enc, proxy, node)
     try:
-        lock, gateway = _acquire_pooled(key, cookies, proxy)
+        lock, gateway = _acquire_pooled(key, cookies, proxy, node)
         with lock:
             yield gateway
     except MuseDirectError:

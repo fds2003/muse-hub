@@ -60,6 +60,9 @@ class Settings(BaseSettings):
     muse_direct_runner_interval_seconds: float = Field(default=0.5, ge=0.2, le=300)
     muse_direct_approval_interval_seconds: float = Field(default=8.0, ge=0.5, le=300)
     muse_default_proxy: str = ""
+    mihomo_controller_url: str = ""
+    mihomo_controller_secret: str = ""
+    mihomo_proxy_group: str = "🚀节点选择"
     static_dir: str = "../frontend/dist"
     novnc_dir: str = "/usr/share/novnc"
 

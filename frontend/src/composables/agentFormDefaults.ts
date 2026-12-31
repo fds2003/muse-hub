@@ -22,6 +22,7 @@ export function createAgentFormDefaults() {
     systemPrompt: '',
     museCookie: '',
     museProxyUrl: '',
+    museNode: '',
     museSessionId: '',
     sessionMode: 'side_chat' as 'side_chat' | 'main' | 'custom',
     proactiveTarget: 'dm' as 'dm' | 'general' | 'selected' | 'off',

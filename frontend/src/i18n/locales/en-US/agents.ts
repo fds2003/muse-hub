@@ -925,5 +925,8 @@ export default {
   "agents.0929": "View login email (Meta Accounts Center)",
   "agents.0930": "Clear saved key",
   "agents.0931": "The saved key is bound to another endpoint; changing the Base URL will not reuse it. Enter a new API Key or clear the old key.",
-  "agents.0932": "Saved key will be cleared on save"
+  "agents.0932": "Saved key will be cleared on save",
+  "agents.0933": "Exit node",
+  "agents.0934": "Auto (default exit)",
+  "agents.0935": "Failed to load nodes, showing bound node only"
 } as const

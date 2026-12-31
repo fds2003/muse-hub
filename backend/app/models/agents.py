@@ -39,6 +39,7 @@ class Agent(IdMixin, CreatedAtMixin, Base):
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
     muse_cookie_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     muse_proxy_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    muse_node: Mapped[str | None] = mapped_column(String(255), nullable=True)
     muse_session_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     session_mode: Mapped[str] = mapped_column(String(16), default="side_chat", nullable=False)
     proactive_target: Mapped[str] = mapped_column(String(16), default="dm", nullable=False)

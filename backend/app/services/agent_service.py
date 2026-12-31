@@ -177,7 +177,7 @@ def update_muse_credentials(
     cookie = data.pop("muse_cookie", None)
     if cookie is not None:
         agent.muse_cookie_enc = encrypt_secret(cookie) if cookie else None
-    for field in ("muse_proxy_url", "muse_session_id", "proactive_channel_id"):
+    for field in ("muse_proxy_url", "muse_node", "muse_session_id", "proactive_channel_id"):
         if field in data:
             setattr(agent, field, data[field])
     for field in ("session_mode", "proactive_target", "approval_policy"):

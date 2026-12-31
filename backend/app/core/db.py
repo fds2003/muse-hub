@@ -94,6 +94,7 @@ def _migrate_v2_columns(connection) -> None:
     _ensure_column(connection, "agents", "llm_base_url", "VARCHAR(512)")
     _ensure_column(connection, "agents", "llm_api_key_enc", "TEXT")
     _ensure_column(connection, "agents", "llm_api_key_base_url", "VARCHAR(512)")
+    _ensure_column(connection, "agents", "muse_node", "VARCHAR(255)")
     connection.execute(text(
         "UPDATE agents SET llm_api_key_base_url = llm_base_url "
         "WHERE llm_api_key_enc IS NOT NULL AND llm_api_key_base_url IS NULL "

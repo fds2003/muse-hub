@@ -28,6 +28,7 @@ export interface AgentOut {
   status: AgentStatus
   has_muse_cookie: boolean
   muse_proxy_url: string | null
+  muse_node: string | null
   muse_session_id: string | null
   session_mode?: 'side_chat' | 'main' | 'custom'
   proactive_target?: 'dm' | 'general' | 'selected' | 'off'

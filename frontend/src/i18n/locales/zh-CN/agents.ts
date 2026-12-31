@@ -925,5 +925,8 @@ export default {
   "agents.0929": "查看登录邮箱（Meta 账户中心）",
   "agents.0930": "清除已保存的 Key",
   "agents.0931": "已保存的 Key 绑定到其他地址，修改 Base URL 后不会自动转发旧 Key；请重新填写 API Key 或清除旧 Key。",
-  "agents.0932": "保存时将清除已保存的 Key"
+  "agents.0932": "保存时将清除已保存的 Key",
+  "agents.0933": "出口节点",
+  "agents.0934": "自动（跟随默认出口）",
+  "agents.0935": "节点列表加载失败，仅显示已绑定节点"
 } as const
