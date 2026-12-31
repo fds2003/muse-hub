@@ -26,3 +26,9 @@ muse_probe_profile/
 shots/
 .deploy_*.tar.gz
 .local-plans/
+
+# 本地文档（含部署拓扑、内部 IP、架构细节等敏感信息，仅本地保留）
+docs/deployment-and-environment.md
+docs/openclash-fnos-controller-api.md
+docs/agent-review-prompt.md
+docs/optimization-plan.md
