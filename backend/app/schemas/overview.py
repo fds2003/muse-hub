@@ -65,7 +65,7 @@ class OverviewJobOut(BaseModel):
 class OverviewAlertOut(BaseModel):
     """One actionable anomaly."""
 
-    kind: Literal["auth_expired", "stalled", "job_error", "low_quota"]
+    kind: Literal["auth_expired", "stalled", "job_error", "low_quota", "shared_proxy"]
     severity: Literal["high", "medium"]
     title: str
     detail: str

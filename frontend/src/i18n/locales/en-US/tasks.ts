@@ -404,5 +404,6 @@ export default {
   "tasks.0403": "Reminder text to send when due, or instructions for Muse to execute",
   "tasks.0404": "Approval note (optional)",
   "tasks.0405": "All types",
-  "tasks.0406": "Filter by approval type"
+  "tasks.0406": "Filter by approval type",
+  "tasks.0407": "Configure"
 } as const

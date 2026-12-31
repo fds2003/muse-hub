@@ -16,6 +16,7 @@ const actionLabel = computed<Record<OverviewAlertKind, string>>(() => ({
   stalled: i18nText('chat.0185'),
   job_error: i18nText('tasks.0016'),
   low_quota: i18nText('tasks.0017'),
+  shared_proxy: i18nText('tasks.0407'),
 }))
 </script>
 
