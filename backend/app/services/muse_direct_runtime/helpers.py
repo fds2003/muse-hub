@@ -115,6 +115,7 @@ def _reply_rich(reply) -> dict:
 
 def _ensure_channel_session(run_id: int, agent_id: int) -> str | None:
     """Route runs by agent.session_mode: isolated side_chat (default), main, or custom."""
+    # 读取阶段：短 session，拿到快照和成员信息后立即关闭，不跨网络持有连接。
     with SessionLocal() as db:
         run = db.get(AgentRun, run_id)
         agent = db.get(Agent, agent_id)
@@ -135,15 +136,24 @@ def _ensure_channel_session(run_id: int, agent_id: int) -> str | None:
             id=agent.id, handle=agent.handle, muse_cookie_enc=agent.muse_cookie_enc,
             muse_proxy_url=agent.muse_proxy_url, muse_session_id=agent.muse_session_id,
         )
-        try:
-            created = muse_direct_client.create_session(snapshot, f"Muse Hub · {channel.name}"[:80])
-        except Exception as error:  # noqa: BLE001 - fall back cleanly
-            logger.warning("channel session creation failed for @%s: %s", agent.handle, error)
-            return agent.muse_session_id or None
-        if created and member is not None:
-            member.meta_session_id = created
-            db.commit()
-        return created or agent.muse_session_id or None
+        member_id = member.id if member is not None else None
+        channel_name = channel.name
+        fallback = agent.muse_session_id or None
+        handle = agent.handle
+    # 网络阶段：无 session，创建 Meta 会话不阻塞连接池。
+    try:
+        created = muse_direct_client.create_session(snapshot, f"Muse Hub · {channel_name}"[:80])
+    except Exception as error:  # noqa: BLE001 - fall back cleanly
+        logger.warning("channel session creation failed for @%s: %s", handle, error)
+        return fallback
+    # 写回阶段：短 session 持久化新会话 id。
+    if created and member_id is not None:
+        with SessionLocal() as db:
+            member = db.get(ChannelMember, member_id)
+            if member is not None:
+                member.meta_session_id = created
+                db.commit()
+    return created or fallback
 
 def _is_transient(error: Exception) -> bool:
     """Recognize the short network faults that deserve one delayed retry."""

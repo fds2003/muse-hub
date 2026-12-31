@@ -146,6 +146,8 @@ def test_stage_trigger_attachments_relays_agent_media_to_hub_inbox(client, admin
         sender_type="agent",
         meta={"attachments": [{"filename": "teammate-shot.png", "url": f"/api/media/{file_id}"}]},
     )
-    lines = attachment_stage._stage_trigger_attachments(SimpleNamespace(id=1, handle="demo"), trigger)
+    rows = (trigger.meta or {}).get("attachments") or []
+    inbox = str(trigger.sender_type) == "agent"
+    lines = attachment_stage._stage_trigger_attachments(SimpleNamespace(id=1, handle="demo"), rows, inbox)
     assert captured and captured[0][1] == "hub_inbox/teammate-shot.png"
     assert "已上传到沙箱" in lines

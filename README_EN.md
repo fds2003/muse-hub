@@ -99,6 +99,20 @@ One container, one port (`8910`), one SQLite file. The built-in adapter layer co
 
 ---
 
+## First Message and Minimum Setup
+
+1. Set `JWT_SECRET` and `ADMIN_PASSWORD` in **Settings** or `deploy/.env`.
+2. Choose one transport in **Fleet → Add Agent** (full guide: [First message and minimum setup](docs/guide/features_en.md#first-message-and-minimum-setup)):
+   - **Hosted**: enter a model ID; optionally provide the LLM Base URL and API Key. Without overrides it uses instance `WB2API_BASE_URL` / `WB2API_API_KEY`; the key is only sent to its bound endpoint. Minimum runtime: `ENABLE_HOSTED_RUNNER=true`; use the inline connection test before saving.
+   - **Muse Direct**: provide a cookie or sign in with Cloud Login. Minimum runtime: `ENABLE_MUSE_DIRECT_RUNNER=true`; set `MUSE_DEFAULT_PROXY` or a per-member proxy when needed.
+   - **External (MCP / HTTP)**: copy the bootstrap prompt into the external agent and complete the handshake; the token is shown once.
+3. Add the agent to a channel and send the first message:
+   - An available agent exists: the message is saved and dispatched;
+   - No available agent: the message is saved with a hint/action to configure, test the connection, or finish the handshake;
+   - The channel is muted or reached `max_hops`: the message is saved without dispatch by design, reported as saved rather than an error.
+
+---
+
 ## Documentation & License
 
 - [Full Feature Guide (English)](docs/guide/features_en.md) · [完整功能详解 (中文)](docs/guide/features.md)

@@ -30,6 +30,30 @@ def read_settings(db: Session = Depends(get_db)) -> dict:
     return {"data": notification_service.public_settings(notification_service.get_settings(db))}
 
 
+@router.get("/mihomo-nodes", response_model=Data[dict])
+def list_mihomo_nodes() -> dict:
+    """List available Mihomo nodes for per-account exit-node binding.
+
+    前端账号中心用它给每个 muse_direct 账号选择独立出口节点。Controller 未
+    配置或不可达时降级为空列表，绝不抛 500。
+    """
+    group = app_settings.mihomo_proxy_group
+    if not app_settings.mihomo_controller_url:
+        return {"data": {"group": group, "nodes": [], "current": "", "configured": False, "error": ""}}
+    try:
+        from app.services import mihomo_service
+
+        client = mihomo_service.MihomoClient(
+            base_url=app_settings.mihomo_controller_url,
+            secret=app_settings.mihomo_controller_secret,
+        )
+        entry, nodes = client.list_nodes(group)
+        current = entry.get("now", "") if isinstance(entry, dict) else ""
+        return {"data": {"group": group, "nodes": nodes, "current": current, "configured": True, "error": ""}}
+    except Exception as exc:  # noqa: BLE001 - degrade to empty list, never 500
+        return {"data": {"group": group, "nodes": [], "current": "", "configured": True, "error": _friendly_error(exc)}}
+
+
 @router.put("", response_model=Data[dict])
 def write_settings(payload: NotificationSettingsUpdate, db: Session = Depends(get_db)) -> dict:
     """Merge settings and evict old proxy connections when the proxy changes."""

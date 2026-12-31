@@ -20,6 +20,14 @@ from app.services.llm_connectivity_service import normalize_llm_base_url
 logger = logging.getLogger(__name__)
 
 
+def _llm_key_binding(base_url: str | None) -> str | None:
+    """Resolve the normalized endpoint a newly saved hosted key is bound to."""
+    try:
+        return normalize_llm_base_url(base_url or settings.wb2api_base_url)
+    except AppError:
+        return None
+
+
 def _initial_status(transport: str, has_cookie: bool = False) -> str:
     """Hosted/direct agents start ready; token-backed agents must handshake."""
     if transport == "hosted":
@@ -66,6 +74,7 @@ def create_agent(db: Session, payload: AgentCreate) -> tuple[Agent, str]:
         data["muse_cookie_enc"] = encrypt_secret(muse_cookie)
     if llm_api_key and llm_api_key.strip():
         data["llm_api_key_enc"] = encrypt_secret(llm_api_key.strip())
+        data["llm_api_key_base_url"] = _llm_key_binding(data.get("llm_base_url"))
     agent = Agent(
         **data,
         status=_initial_status(payload.transport, bool(muse_cookie)),
@@ -124,8 +133,11 @@ def update_agent(db: Session, agent_id: int, payload: AgentUpdate) -> Agent:
         data["llm_base_url"] = normalize_llm_base_url(data["llm_base_url"])
     if clear_llm_key:
         agent.llm_api_key_enc = None
+        agent.llm_api_key_base_url = None
     elif llm_api_key is not None and llm_api_key.strip():
         agent.llm_api_key_enc = encrypt_secret(llm_api_key.strip())
+        target = data["llm_base_url"] if "llm_base_url" in data else agent.llm_base_url
+        agent.llm_api_key_base_url = _llm_key_binding(target)
     for field in ("display_name", "role", "system_prompt"):
         if field in data and data[field] is None:
             data.pop(field)
@@ -165,7 +177,7 @@ def update_muse_credentials(
     cookie = data.pop("muse_cookie", None)
     if cookie is not None:
         agent.muse_cookie_enc = encrypt_secret(cookie) if cookie else None
-    for field in ("muse_proxy_url", "muse_session_id", "proactive_channel_id"):
+    for field in ("muse_proxy_url", "muse_node", "muse_session_id", "proactive_channel_id"):
         if field in data:
             setattr(agent, field, data[field])
     for field in ("session_mode", "proactive_target", "approval_policy"):

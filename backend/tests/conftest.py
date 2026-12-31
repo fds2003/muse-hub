@@ -6,13 +6,21 @@ import uuid
 from pathlib import Path
 
 TEST_DB_PATH = Path(tempfile.gettempdir()) / f"muse_test_{uuid.uuid4().hex}.db"
+TEST_ENV_FILE = Path(tempfile.gettempdir()) / f"muse_test_absent_{uuid.uuid4().hex}.env"
 
+os.environ["MUSE_ENV_FILE"] = str(TEST_ENV_FILE)
 os.environ["ENVIRONMENT"] = "test"
 os.environ["JWT_SECRET"] = "test-jwt-secret-0123456789abcdef"
 os.environ["ADMIN_USERNAME"] = "admin"
 os.environ["ADMIN_PASSWORD"] = "admin-test-password"
 os.environ["DB_PATH"] = str(TEST_DB_PATH)
 os.environ["PUBLIC_BASE_URL"] = "http://testserver"
+os.environ["WB2API_BASE_URL"] = "http://127.0.0.1:9/v1"
+os.environ["WB2API_API_KEY"] = "test-fake-wb2api-key"
+os.environ["MUSE_DEFAULT_PROXY"] = ""
+os.environ["APPROVAL_PIN"] = ""
+os.environ["CORS_ORIGINS"] = "*"
+os.environ["ENABLE_PASSWORDLESS_LOGIN"] = "false"
 os.environ["ENABLE_HOSTED_RUNNER"] = "false"
 os.environ["ENABLE_MUSE_DIRECT_RUNNER"] = "false"
 os.environ["ENABLE_SCHEDULER"] = "false"

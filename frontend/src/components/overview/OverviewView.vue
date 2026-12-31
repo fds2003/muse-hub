@@ -84,6 +84,7 @@ async function inspect() {
 function handleAlert(kind: string, alert: OverviewAlertOut) {
   if (kind === 'low_quota') { quotaAgentId.value = alert.agent_id ?? null; quotaOpen.value = true; return }
   if (kind === 'job_error') { if (alert.channel_id) emit('openChat', alert.channel_id); return }
+  if (kind === 'shared_proxy') { emit('toast', { text: alert.detail, tone: 'info' }); return }
   const agent = props.agents.find((a) => a.id === alert.agent_id)
   if (!agent) return
   if (kind === 'auth_expired') emit('openCloudLogin', agent)

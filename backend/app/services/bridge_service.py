@@ -330,7 +330,72 @@ def report_progress(db: Session, task_id: int, agent: Agent, payload: TaskProgre
     return task_service.task_to_dict(task)
 
 
-def complete_task(db: Session, task_id: int, agent: Agent, payload: TaskCompleteIn) -> dict:
+def _lease_guarded_task_update(
+    db: Session, task: Task, payload: TaskCompleteIn, target_status: str,
+    needs_review: bool, result_text: str | None, progress: int,
+) -> None:
+    """CAS the task only while its lease token is valid and unexpired."""
+    result = db.execute(
+        update(Task)
+        .where(
+            Task.id == task.id, Task.status == "running",
+            Task.lease_token == payload.lease_token,
+            Task.lease_expires_at.is_not(None),
+            Task.lease_expires_at > utcnow(),
+        )
+        .values(status=target_status, progress=progress, result_summary=result_text,
+                error_detail=payload.error_detail, current_step="等待主人验收交付" if needs_review
+                else ("任务完成" if target_status == "done" else target_status),
+                lease_token=None, lease_expires_at=None, updated_at=utcnow())
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount == 0:
+        db.rollback()
+        raise ConflictError("租约无效或任务状态不可完成")
+    db.flush()
+    db.refresh(task)
+
+
+def _close_task_run(
+    db: Session, task: Task, agent: Agent, payload: TaskCompleteIn, needs_review: bool,
+    target_status: str, result_text: str | None, run_id: int | None, attempt_token: str | None,
+) -> None:
+    """Close the run belonging to this completion, guarding a supplied attempt."""
+    if run_id is not None:
+        run = db.get(AgentRun, run_id)
+        if run is not None and (run.task_id != task.id or run.agent_id != agent.id):
+            run = None
+    else:
+        run = db.scalar(
+            select(AgentRun).where(AgentRun.task_id == task.id, AgentRun.agent_id == agent.id)
+            .order_by(AgentRun.id.desc())
+        )
+    if run is None:
+        if attempt_token is not None:
+            db.rollback()
+            raise ConflictError("run attempt is stale")
+        return
+    conditions = [AgentRun.id == run.id]
+    if attempt_token is not None:
+        conditions.extend([AgentRun.status == "running", AgentRun.attempt_token == attempt_token])
+    result = db.execute(update(AgentRun).where(*conditions).values(
+        status="waiting_approval" if needs_review else target_status,
+        finished_at=None if needs_review else utcnow(),
+        error_detail=payload.error_detail, attempt_token=None,
+    ))
+    if result.rowcount == 0:
+        db.rollback()
+        raise ConflictError("run attempt is stale")
+    db.add(AgentRunStep(
+        run_id=run.id, step_no=_next_step_no(db, run.id), kind="message",
+        detail_json=json.dumps({"result_summary": result_text, "status": target_status}, ensure_ascii=False),
+    ))
+
+
+def complete_task(
+    db: Session, task_id: int, agent: Agent, payload: TaskCompleteIn, *,
+    commit: bool = True, run_id: int | None = None, attempt_token: str | None = None,
+) -> dict:
     """CAS-complete a leased task, honor human review and wake downstream tasks."""
     task = _task_for_agent(db, task_id, agent)
     target_status = payload.status
@@ -341,37 +406,18 @@ def complete_task(db: Session, task_id: int, agent: Agent, payload: TaskComplete
     if result_text is not None:
         result_text = task_service.apply_result_guardrails(db, task, result_text)
     progress = 100 if target_status == "done" else task.progress
-    result = db.execute(
-        update(Task)
-        .where(Task.id == task.id, Task.status == "running", Task.lease_token == payload.lease_token)
-        .values(status=target_status, progress=progress, result_summary=result_text,
-                error_detail=payload.error_detail, current_step="等待主人验收交付" if needs_review
-                else ("任务完成" if target_status == "done" else target_status),
-                lease_token=None, lease_expires_at=None, updated_at=utcnow())
-    )
-    if result.rowcount == 0:
-        db.rollback()
-        raise ConflictError("租约无效或任务状态不可完成")
-    run = db.scalar(
-        select(AgentRun).where(AgentRun.task_id == task.id, AgentRun.agent_id == agent.id).order_by(AgentRun.id.desc())
-    )
-    if run is not None:
-        db.execute(update(AgentRun).where(AgentRun.id == run.id).values(
-            status="waiting_approval" if needs_review else target_status,
-            finished_at=None if needs_review else utcnow(),
-            error_detail=payload.error_detail,
-        ))
-        db.add(AgentRunStep(
-            run_id=run.id, step_no=_next_step_no(db, run.id), kind="message",
-            detail_json=json.dumps({"result_summary": result_text, "status": target_status}, ensure_ascii=False),
-        ))
+    _lease_guarded_task_update(db, task, payload, target_status, needs_review, result_text, progress)
+    _close_task_run(db, task, agent, payload, needs_review, target_status, result_text, run_id, attempt_token)
     agent.status = "waiting_human" if needs_review else "idle"
     agent.current_task_id = task.id if needs_review else None
     agent.current_step = "等待主人验收交付" if needs_review else "任务完成"
-    db.commit()
-    db.refresh(task)
     if target_status == "done":
-        task_service.wake_downstream_tasks(db, task)
+        task_service.wake_downstream_tasks(db, task, commit=False)
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+    db.refresh(task)
     return task_service.task_to_dict(task)
 
 
@@ -398,9 +444,47 @@ def _resolve_active_run(
     return None
 
 
+def _resolve_reply_run(
+    db: Session, agent_id: int, channel_id: int, run_id: int | None, attempt_token: str | None
+) -> AgentRun | None:
+    """Resolve the active run for a reply and reject a stale supplied attempt."""
+    latest_run = _resolve_active_run(db, agent_id, channel_id, run_id)
+    if attempt_token is None:
+        return latest_run
+    if (
+        latest_run is None or latest_run.status != "running"
+        or latest_run.attempt_token != attempt_token
+    ):
+        raise ConflictError("run attempt is stale")
+    return latest_run
+
+
+def _close_reply_run(
+    db: Session, run: AgentRun, agent: Agent, message: Message, payload: AgentMessageIn,
+    attempt_token: str | None,
+) -> object | None:
+    """Close the reply run, optionally guarded by its attempt token and finalize discussion."""
+    if payload.task_id is None:
+        conditions = [AgentRun.id == run.id]
+        if attempt_token is not None:
+            conditions.extend([AgentRun.status == "running", AgentRun.attempt_token == attempt_token])
+        result = db.execute(update(AgentRun).where(*conditions).values(
+            status="done", finished_at=utcnow(), attempt_token=None,
+        ))
+        if result.rowcount == 0:
+            db.rollback()
+            raise ConflictError("run attempt is stale")
+    db.add(AgentRunStep(
+        run_id=run.id, step_no=_next_step_no(db, run.id), kind="message",
+        detail_json=json.dumps({"message_id": message.id, "content": payload.content}, ensure_ascii=False),
+    ))
+    return discussion_service.finalize_discussion(db, run, agent, message)
+
+
 def post_message(
     db: Session, agent: Agent, channel_id: int, payload: AgentMessageIn,
-    meta: dict | None = None, run_id: int | None = None,
+    meta: dict | None = None, run_id: int | None = None, *,
+    commit: bool = True, attempt_token: str | None = None,
 ) -> tuple[Message, dict]:
     """Persist an agent reply with optional rich metadata, route it and close its run."""
     _ensure_member(db, channel_id, agent.id)
@@ -409,7 +493,7 @@ def post_message(
         task = task_service.get_task(db, payload.task_id)
         if task.channel_id != channel.id or task.assignee_agent_id not in (None, agent.id):
             raise ConflictError("任务与频道或智能体不匹配")
-    latest_run = _resolve_active_run(db, agent.id, channel.id, run_id)
+    latest_run = _resolve_reply_run(db, agent.id, channel.id, run_id, attempt_token)
     trigger = db.get(Message, latest_run.trigger_message_id) if latest_run is not None else None
     hop_count = (trigger.hop_count + 1) if trigger is not None else 1
     message = Message(
@@ -421,17 +505,15 @@ def post_message(
     )
     db.add(message)
     db.flush()
-    result = router_service.route_message(db, channel, message, "chat")
+    result = router_service.route_message(db, channel, message, "chat", commit=commit)
     context_item = None
     if latest_run is not None:
-        db.execute(update(AgentRun).where(AgentRun.id == latest_run.id).values(status="done", finished_at=utcnow()))
-        db.add(AgentRunStep(
-            run_id=latest_run.id, step_no=_next_step_no(db, latest_run.id), kind="message",
-            detail_json=json.dumps({"message_id": message.id, "content": payload.content}, ensure_ascii=False),
-        ))
-        context_item = discussion_service.finalize_discussion(db, latest_run, agent, message)
-    db.commit()
-    db.refresh(message)
+        context_item = _close_reply_run(db, latest_run, agent, message, payload, attempt_token)
+    if commit:
+        db.commit()
+        db.refresh(message)
+    else:
+        db.flush()
     context_service.maybe_compress_thread(db, channel.id, message.thread_id)
     if context_item is not None:
         result["context_item_id"] = context_item.id

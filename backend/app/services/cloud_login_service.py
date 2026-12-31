@@ -17,6 +17,7 @@ from app.core.exceptions import ConflictError, NotFoundError
 from app.core.security import decrypt_secret
 from app.models import Agent
 from app.services import notification_service
+from app.services.muse_direct.transport import _switch_node
 from app.services.cloud_login_cdp import (
     fetch_cdp_muse_cookies,
     find_chromium_binary,
@@ -221,6 +222,13 @@ async def _maybe_seed_cookies(cdp_port: int, cookie_enc: str | None, safe_url: s
         await inject_cdp_muse_cookies(cdp_port, cookie_header, safe_url)
 
 
+async def _switch_browser_node(agent: Agent) -> None:
+    """Switch Mihomo to the agent's bound exit node before spawning the browser."""
+    node = agent.muse_node
+    if node:
+        await asyncio.to_thread(_switch_node, node)
+
+
 async def start_session(agent_id: int, mode: str = "login", reset_profile: bool = False, start_url: str | None = None) -> dict:
     """Start an isolated cloud browser session ('login' auto-closes; 'browse' stays open)."""
     clean_mode = "browse" if mode == "browse" else "login"
@@ -241,6 +249,7 @@ async def start_session(agent_id: int, mode: str = "login", reset_profile: bool 
     active_sessions = [s for s in _by_token.values() if s.status in ("starting", "waiting_login")]
     if len(active_sessions) >= MAX_CONCURRENT_SESSIONS:
         raise ConflictError(_concurrency_detail(active_sessions))
+    await _switch_browser_node(agent)
     display_num = _allocate_display()
     try:
         vnc_port = pick_free_port(5910, 5950)

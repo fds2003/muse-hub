@@ -193,7 +193,7 @@ def cancel_queued_runs(
         db.execute(
             update(AgentRun)
             .where(AgentRun.id.in_(run_ids), AgentRun.status == "queued")
-            .values(status="cancelled", finished_at=utcnow(), error_detail=reason)
+            .values(status="cancelled", finished_at=utcnow(), error_detail=reason, attempt_token=None)
         )
     if commit:
         db.commit()

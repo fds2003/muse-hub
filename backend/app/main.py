@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import uuid
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.core.config import BACKEND_DIR, settings
 from app.core.db import SessionLocal, init_db
+from app.core import observability
 from app.core.exceptions import register_exception_handlers
 from app.core.security_headers import SecurityHeadersMiddleware
 from app.routes import (
@@ -105,7 +107,9 @@ def _mount_frontend(application: FastAPI) -> None:
         candidate = (static_dir / full_path).resolve()
         if full_path and candidate.is_file() and static_dir in candidate.parents:
             return FileResponse(candidate)
-        return FileResponse(index_file)
+        # index.html 必须 no-cache，否则升级后浏览器/代理会继续用旧 index.html，
+        # 引用已不存在的旧 hash JS，导致前端资源加载失败（经典 SPA 升级缓存坑）。
+        return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
 
 
 def _register_routers(application: FastAPI) -> None:
@@ -165,6 +169,18 @@ def create_app() -> FastAPI:
     )
     application.add_middleware(SecurityHeadersMiddleware)
     register_exception_handlers(application)
+
+    @application.middleware("http")
+    async def request_id_middleware(request, call_next):
+        request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
+        token = observability.set_request_id(request_id)
+        try:
+            response = await call_next(request)
+        finally:
+            observability.reset_request_id(token)
+        response.headers["X-Request-ID"] = request_id
+        return response
+
     _register_routers(application)
     _mount_frontend(application)
     return application

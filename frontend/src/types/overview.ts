@@ -39,7 +39,7 @@ export interface OverviewJobOut {
   last_status: 'ok' | 'error' | null
   last_error: string | null
 }
-export type OverviewAlertKind = 'auth_expired' | 'stalled' | 'job_error' | 'low_quota'
+export type OverviewAlertKind = 'auth_expired' | 'stalled' | 'job_error' | 'low_quota' | 'shared_proxy'
 export interface OverviewAlertOut {
   kind: OverviewAlertKind
   severity: 'high' | 'medium'

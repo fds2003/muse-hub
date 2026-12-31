@@ -9,6 +9,13 @@ export interface WsChannelEvent {
 }
 
 type EventListener = (ev: WsChannelEvent) => void
+type SubscribedListener = (channelId: number) => void
+type Waiter = {
+  channelId: number
+  gen: number
+  resolve: () => void
+  reject: (err: Error) => void
+}
 
 export const useWsStore = defineStore('ws', () => {
   const connected = ref(false)
@@ -18,9 +25,16 @@ export const useWsStore = defineStore('ws', () => {
   let pingTimer: number | null = null
   let backoffMs = 1000
   let activeToken = ''
+  let connGen = 0
+  let connId = ''
+  let reqSeq = 0
   const subscribedChannels = new Set<number>()
+  const ackedChannels = new Set<number>()
   const listeners = new Set<EventListener>()
   const reconnectListeners = new Set<() => void>()
+  const subscribedListeners = new Set<SubscribedListener>()
+  const waiters: Waiter[] = []
+  const pendingSubscribeReqs = new Map<string, number>()
   let hasConnectedOnce = false
   let listenersBound = false
   let reconnectNoticeTimer: number | null = null
@@ -49,6 +63,20 @@ export const useWsStore = defineStore('ws', () => {
     void connect(activeToken)
   }
 
+  function forceReconnect() {
+    if (!activeToken) return
+    clearTimers()
+    connected.value = false
+    const old = socket
+    socket = null
+    if (old) {
+      old.onclose = null
+      old.close()
+    }
+    backoffMs = 1000
+    void connect(activeToken)
+  }
+
   function bindNetworkListeners() {
     if (listenersBound || typeof window === 'undefined') return
     listenersBound = true
@@ -68,21 +96,59 @@ export const useWsStore = defineStore('ws', () => {
     return () => reconnectListeners.delete(fn)
   }
 
+  function onSubscribed(fn: SubscribedListener): () => void {
+    subscribedListeners.add(fn)
+    return () => subscribedListeners.delete(fn)
+  }
+
   function sendFrame(data: Record<string, unknown>) {
     if (socket && socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify(data))
     }
   }
 
-  function subscribe(channelId: number) {
+  function nextReqId() {
+    reqSeq += 1
+    return `sub-${connGen}-${reqSeq}`
+  }
+
+  function sendSubscribe(channelId: number) {
+    const reqId = nextReqId()
+    pendingSubscribeReqs.set(reqId, channelId)
+    sendFrame({ type: 'subscribe', channel_id: channelId, req_id: reqId })
+  }
+
+  function waitForAck(channelId: number, gen: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      waiters.push({ channelId, gen, resolve, reject })
+    })
+  }
+
+  function rejectWaiters() {
+    const pending = waiters.splice(0, waiters.length)
+    pending.forEach((item) => item.reject(new Error('websocket closed before subscribe ack')))
+  }
+
+  function subscribe(channelId: number): Promise<void> {
     subscribedChannels.add(channelId)
-    sendFrame({ type: 'subscribe', channel_id: channelId })
+    const live = connected.value && socket?.readyState === WebSocket.OPEN
+    const promise = waitForAck(channelId, live ? connGen : 0)
+    if (live) sendSubscribe(channelId)
+    return promise
+  }
+
+  function unsubscribe(channelId: number) {
+    subscribedChannels.delete(channelId)
+    ackedChannels.delete(channelId)
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      sendFrame({ type: 'unsubscribe', channel_id: channelId, req_id: nextReqId() })
+    }
   }
 
   function syncSubscriptions(channelIds: number[]) {
     for (const id of channelIds) {
       if (!subscribedChannels.has(id)) {
-        subscribe(id)
+        void subscribe(id).catch(() => {})
       }
     }
   }
@@ -96,6 +162,38 @@ export const useWsStore = defineStore('ws', () => {
       window.clearInterval(pingTimer)
       pingTimer = null
     }
+  }
+
+  function resolveWaiters(channelId: number) {
+    for (let i = waiters.length - 1; i >= 0; i -= 1) {
+      const item = waiters[i]
+      if (item.channelId !== channelId) continue
+      if (item.gen !== 0 && item.gen !== connGen) continue
+      waiters.splice(i, 1)
+      item.resolve()
+    }
+  }
+
+  function handleAck(msg: Record<string, unknown>, ws: WebSocket) {
+    if (socket !== ws) return
+    if (connId && msg.conn_id && msg.conn_id !== connId) return
+    if (msg.conn_id && !connId) connId = String(msg.conn_id)
+    const channelId = Number(msg.channel_id)
+    if (!Number.isFinite(channelId)) return
+    if (msg.action === 'unsubscribe') {
+      ackedChannels.delete(channelId)
+      return
+    }
+    if (msg.action !== 'subscribe') return
+    const reqId = typeof msg.req_id === 'string' ? msg.req_id : ''
+    if (reqId) {
+      const expected = pendingSubscribeReqs.get(reqId)
+      if (expected !== channelId) return
+      pendingSubscribeReqs.delete(reqId)
+    }
+    ackedChannels.add(channelId)
+    resolveWaiters(channelId)
+    subscribedListeners.forEach((fn) => fn(channelId))
   }
 
   async function connect(token: string) {
@@ -115,24 +213,44 @@ export const useWsStore = defineStore('ws', () => {
     const url = `${proto}//${window.location.host}/api/ws?${authParam}`
     const ws = new WebSocket(url)
     socket = ws
+    connGen += 1
+    const myGen = connGen
 
     ws.onopen = () => {
-      if (socket !== ws) return
+      if (socket !== ws || myGen !== connGen) return
       clearReconnectNotice()
       connected.value = true
+      connId = ''
+      ackedChannels.clear()
+      pendingSubscribeReqs.clear()
       backoffMs = 1000
-      for (const chId of subscribedChannels) {
-        sendFrame({ type: 'subscribe', channel_id: chId })
-      }
+      for (const chId of subscribedChannels) sendSubscribe(chId)
       if (hasConnectedOnce) reconnectListeners.forEach((fn) => fn())
       hasConnectedOnce = true
       pingTimer = window.setInterval(() => sendFrame({ type: 'ping' }), 25000)
     }
 
     ws.onmessage = (evt) => {
-      if (socket !== ws) return
+      if (socket !== ws || myGen !== connGen) return
       try {
         const msg = JSON.parse(evt.data)
+        if (msg?.type === 'ack' || msg?.type === 'error') {
+          if (msg.type === 'ack') handleAck(msg, ws)
+          return
+        }
+        if (msg?.type === 'resync_required' && Number.isFinite(Number(msg.channel_id))) {
+          const ev: WsChannelEvent = {
+            channel_id: Number(msg.channel_id),
+            kind: 'resync.required',
+            payload: (msg.event?.reason ? { reason: String(msg.event.reason) } : {}) as Record<string, unknown>,
+          }
+          listeners.forEach((fn) => fn(ev))
+          // The bounded queue overflowed, so buffered events for any channel
+          // may be missing. Reconnect so every subscription re-syncs from its
+          // cursor instead of relying on a single channel's marker.
+          forceReconnect()
+          return
+        }
         if (msg?.type === 'event' && msg.event?.kind) {
           const ev: WsChannelEvent = {
             channel_id: Number(msg.channel_id),
@@ -151,6 +269,10 @@ export const useWsStore = defineStore('ws', () => {
       connected.value = false
       clearTimers()
       socket = null
+      connId = ''
+      ackedChannels.clear()
+      pendingSubscribeReqs.clear()
+      rejectWaiters()
       if (!activeToken || evt.code === 4401 || evt.code === 4403) {
         clearReconnectNotice()
         return
@@ -170,6 +292,10 @@ export const useWsStore = defineStore('ws', () => {
     }
     clearTimers()
     connected.value = false
+    connId = ''
+    ackedChannels.clear()
+    pendingSubscribeReqs.clear()
+    rejectWaiters()
     if (socket) {
       const old = socket
       socket = null
@@ -177,5 +303,12 @@ export const useWsStore = defineStore('ws', () => {
     }
   }
 
-  return { connected, reconnecting, reconnectNow, connect, disconnect, subscribe, syncSubscriptions, onEvent, onReconnect }
+  function isAcked(channelId: number) {
+    return connected.value && ackedChannels.has(channelId)
+  }
+
+  return {
+    connected, reconnecting, reconnectNow, connect, disconnect, subscribe, unsubscribe,
+    isAcked, syncSubscriptions, onEvent, onReconnect, onSubscribed,
+  }
 })

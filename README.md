@@ -96,6 +96,20 @@ flowchart LR
 
 ---
 
+## 首条消息与最低配置
+
+1. 在「系统设置」或 `deploy/.env` 配置 `JWT_SECRET`、`ADMIN_PASSWORD`。
+2. 在 **Fleet → Add Agent** 选择一种接入（详见[完整配置说明](docs/guide/features.md#首条消息与最低配置)）：
+   - **Hosted**：填写模型 ID；可选填 LLM Base URL 与 API Key，不填时使用实例级 `WB2API_BASE_URL` / `WB2API_API_KEY`，Key 仅发往绑定的地址。最低环境：`ENABLE_HOSTED_RUNNER=true`；保存前可用表单内连接测试确认有有效回复。
+   - **Muse Direct**：填写 Cookie 或使用 Cloud Login 登录；最低环境 `ENABLE_MUSE_DIRECT_RUNNER=true`，需要代理时配置 `MUSE_DEFAULT_PROXY` 或成员代理。
+   - **External (MCP / HTTP)**：创建后复制握手提示词到外部 Agent，完成握手后即可派发；token 只显示一次。
+3. 把 Agent 加入频道后发送第一条消息：
+   - 有可用 Agent：消息保存并派发；
+   - 当前没有可接手 Agent：消息已保存，界面提示配置、连接测试或握手入口；
+   - 频道静音或达到 `max_hops`：消息按设计不派发，按「已保存」提示，不报异常。
+
+---
+
 ## 文档与开源协议
 
 - [完整功能详解 (中文)](docs/guide/features.md) · [Full Feature Guide (English)](docs/guide/features_en.md)

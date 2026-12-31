@@ -5,6 +5,7 @@ import { confirmDialog } from '@/composables/useConfirm'
 import { useOverlayLayer } from '@/components/layout/overlayLayer'
 import { X, Globe, Trash2, Eye, Sparkles, Cpu, ChevronDown } from 'lucide-vue-next'
 import { agentApi } from '@/api/agents'
+import { settingsApi } from '@/api/settings'
 import { ApiError } from '@/api/client'
 import { getRolePresets, type RolePreset } from '@/constants/rolePresets'
 import HandshakePromptCard from '@/components/agents/HandshakePromptCard.vue'
@@ -17,8 +18,20 @@ const props = defineProps<{ open: boolean; editingAgent: AgentOut | null; latest
 
 const emit = defineEmits<{ (e: 'close'): void; (e: 'saved', msg: string): void; (e: 'openCloudLogin', agent: AgentOut): void }>()
 
-const { handle, displayName, role, transport, modelId, llmBaseUrl, llmApiKey, systemPrompt, museCookie, museProxyUrl, museSessionId, sessionMode, proactiveTarget, proactiveChannelId, approvalPolicy } = toRefs(reactive(createAgentFormDefaults()))
+const { handle, displayName, role, transport, modelId, llmBaseUrl, llmApiKey, systemPrompt, museCookie, museProxyUrl, museNode, museSessionId, sessionMode, proactiveTarget, proactiveChannelId, approvalPolicy } = toRefs(reactive(createAgentFormDefaults()))
 const showDevModes = ref(false)
+const mihomoNodes = ref<string[]>([])
+const mihomoNodeError = ref('')
+async function loadMihomoNodes() {
+  try {
+    const res = await settingsApi.mihomoNodes()
+    mihomoNodes.value = res.nodes || []
+    mihomoNodeError.value = res.error || ''
+  } catch {
+    mihomoNodes.value = []
+    mihomoNodeError.value = i18nText('agents.0935')
+  }
+}
 const selectedPresetKey = ref('')
 const rolePresets = computed(() => getRolePresets())
 const promptPreviewText = ref('')
@@ -26,6 +39,7 @@ const previewLoading = ref(false)
 const { onCookiePaste, proxyError } = useAgentCredentialForm(museCookie, museProxyUrl)
 
 const submitting = ref(false)
+const clearLlmApiKey = ref(false)
 const errorMsg = ref('')
 const createdResult = ref<AgentCreated | null>(null)
 const dialogRoot = ref<HTMLElement | null>(null)
@@ -80,10 +94,11 @@ async function removeCurrentAgent() {
 }
 
 watch(() => [props.open, props.editingAgent], () => {
-  errorMsg.value = ''; createdResult.value = null; showDevModes.value = false; selectedPresetKey.value = ''; promptPreviewText.value = ''
+  errorMsg.value = ''; createdResult.value = null; showDevModes.value = false; selectedPresetKey.value = ''; promptPreviewText.value = ''; clearLlmApiKey.value = false
   const a = props.editingAgent
   handle.value = a?.handle ?? ''; displayName.value = a?.display_name ?? ''; role.value = a?.role || 'worker'; systemPrompt.value = a?.system_prompt || ''; transport.value = a?.transport ?? 'muse_direct'; modelId.value = a?.model_id || 'gpt-4o-mini'; llmBaseUrl.value = a?.llm_base_url || ''; llmApiKey.value = ''
-  museCookie.value = ''; museProxyUrl.value = a?.muse_proxy_url || ''; museSessionId.value = a?.muse_session_id || ''; sessionMode.value = a?.session_mode || 'side_chat'; proactiveTarget.value = a?.proactive_target || 'dm'; proactiveChannelId.value = a?.proactive_channel_id ?? null; approvalPolicy.value = a?.approval_policy ?? 'manual'
+  museCookie.value = ''; museProxyUrl.value = a?.muse_proxy_url || ''; museNode.value = a?.muse_node || ''; museSessionId.value = a?.muse_session_id || ''; sessionMode.value = a?.session_mode || 'side_chat'; proactiveTarget.value = a?.proactive_target || 'dm'; proactiveChannelId.value = a?.proactive_channel_id ?? null; approvalPolicy.value = a?.approval_policy ?? 'manual'
+  if (props.open && transport.value === 'muse_direct') loadMihomoNodes()
 })
 
 async function submit() {
@@ -100,6 +115,7 @@ async function submit() {
           model_id: modelId.value.trim() || 'default',
           llm_base_url: llmBaseUrl.value.trim() || null,
           ...(llmApiKey.value.trim() ? { llm_api_key: llmApiKey.value.trim() } : {}),
+          ...(clearLlmApiKey.value && !llmApiKey.value.trim() ? { clear_llm_api_key: true } : {}),
         } : {}),
         ...(props.editingAgent.transport === 'muse_direct' ? {
           session_mode: sessionMode.value,
@@ -111,6 +127,7 @@ async function submit() {
       if (props.editingAgent.transport === 'muse_direct') {
         const body: Record<string, unknown> = {
           muse_proxy_url: museProxyUrl.value.trim() || null,
+          muse_node: museNode.value.trim() || null,
           muse_session_id: museSessionId.value.trim() || null,
           session_mode: sessionMode.value,
           proactive_target: proactiveTarget.value,
@@ -148,6 +165,7 @@ async function submit() {
     } else if (transport.value === 'muse_direct') {
       payload.muse_cookie = cleanCookie(museCookie.value) || null
       payload.muse_proxy_url = museProxyUrl.value.trim() || null
+      payload.muse_node = museNode.value.trim() || null
       payload.muse_session_id = museSessionId.value.trim() || null
       payload.session_mode = sessionMode.value
       payload.proactive_target = proactiveTarget.value
@@ -248,10 +266,19 @@ async function submit() {
               </select>
             </div>
           </div>
+          <div class="space-y-1">
+            <label class="text-[#52525B] font-medium">{{ $t('agents.0933') }}</label>
+            <select v-model="museNode" class="min-h-10 w-full px-3 py-2 rounded-md border border-[#EAEAEF] bg-white">
+              <option value="">{{ $t('agents.0934') }}</option>
+              <option v-if="museNode && !mihomoNodes.includes(museNode)" :value="museNode">{{ museNode }}</option>
+              <option v-for="n in mihomoNodes" :key="n" :value="n">{{ n }}</option>
+            </select>
+            <p v-if="mihomoNodeError" class="text-[11px] text-[#8A8A93]">{{ mihomoNodeError }}</p>
+          </div>
           <MuseDirectSessionSettings :agent-id="editingAgent?.id ?? null" :channels="channels" v-model:session-mode="sessionMode" v-model:proactive-target="proactiveTarget" v-model:proactive-channel-id="proactiveChannelId" v-model:muse-session-id="museSessionId" />
         </template>
 
-        <HostedLlmSettingsPane v-else-if="transport === 'hosted'" v-model:base-url="llmBaseUrl" v-model:api-key="llmApiKey" v-model:model-id="modelId" :has-saved-key="!!editingAgent?.has_llm_api_key" :agent-id="editingAgent?.id ?? null" />
+        <HostedLlmSettingsPane v-else-if="transport === 'hosted'" v-model:base-url="llmBaseUrl" v-model:api-key="llmApiKey" v-model:model-id="modelId" :has-saved-key="!!editingAgent?.has_llm_api_key" :saved-key-base-url="editingAgent?.llm_api_key_base_url ?? null" :clear-saved-key="clearLlmApiKey" :agent-id="editingAgent?.id ?? null" @clear-saved-key="clearLlmApiKey = !clearLlmApiKey" />
 
         <div class="space-y-1.5">
           <div class="flex items-center justify-between gap-2">

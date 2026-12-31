@@ -89,56 +89,66 @@ def test_native_task_error_is_redacted(client, admin_headers, agent_factory, mon
 
 def test_models_lists_configured_hosted_agents(client, admin_headers):
     token = _rotate_key(client, admin_headers)
-    agent = _hosted_agent(client, admin_headers, llm_base_url="https://llm.example.com/v1")
-    unconfigured = _hosted_agent(client, admin_headers)
+    configured = _hosted_agent(
+        client, admin_headers, llm_base_url="https://llm.example.com/v1", llm_api_key="sk-models-fake",
+    )
+    stale = _hosted_agent(
+        client, admin_headers, llm_base_url="https://llm.example.com/v1", llm_api_key="sk-stale-fake",
+    )
+    client.patch(f"/api/agents/{stale['id']}", json={"llm_base_url": "https://other.example.com/v1"},
+                 headers=admin_headers)
+    fallback = _hosted_agent(client, admin_headers)
     response = client.get("/v1/models", headers={"Authorization": f"Bearer {token}"})
     assert response.status_code == 200, response.text
     ids = [row["id"] for row in response.json()["data"]]
-    assert f"muse:{agent['handle']}" in ids
-    assert f"muse:{unconfigured['handle']}" not in ids
+    assert f"muse:{configured['handle']}" in ids and f"muse:{fallback['handle']}" in ids
+    assert f"muse:{stale['handle']}" not in ids
+
+
+class _FakeStreamResponse:
+    status_code = 200
+
+    async def aiter_lines(self):
+        yield 'data: {"choices":[{"delta":{"content":"来自 hosted 的回复"}}]}'
+        yield "data: [DONE]"
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+
+def _hosted_chat_payload(agent, *, stream=False):
+    return {
+        "model": f"muse:{agent['handle']}",
+        "messages": [{"role": "user", "content": "hello hosted"}],
+        "temperature": 0.4,
+        "max_tokens": 64,
+        "stream": stream,
+    }
+
+
+def _hosted_passthrough_agent(client, admin_headers):
+    return _hosted_agent(
+        client, admin_headers, llm_base_url="https://llm.example.com/v1",
+        llm_api_key="sk-agent-own", model_id="my-model",
+    )
 
 
 def test_chat_completions_routes_hosted_agent_through_its_llm(
     client, admin_headers, monkeypatch,
 ):
     token = _rotate_key(client, admin_headers)
-    agent = _hosted_agent(
-        client, admin_headers, llm_base_url="https://llm.example.com/v1",
-        llm_api_key="sk-agent-own", model_id="my-model",
-    )
+    agent = _hosted_passthrough_agent(client, admin_headers)
     captured = {}
 
     async def fake_post(_self, url, **kwargs):
         captured.update(url=url, **kwargs)
         return _fake_response(200, "来自 hosted 的回复")
 
-    class FakeStreamResponse:
-        status_code = 200
-
-        async def aiter_lines(self):
-            yield 'data: {"choices":[{"delta":{"content":"来自 hosted 的回复"}}]}'
-            yield "data: [DONE]"
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
-            return False
-
-    streamed_capture = {}
-
-    def fake_stream(_self, method, url, **kwargs):
-        streamed_capture.update(method=method, url=url, **kwargs)
-        return FakeStreamResponse()
-
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
-    monkeypatch.setattr(httpx.AsyncClient, "stream", fake_stream)
-    payload = {
-        "model": f"muse:{agent['handle']}",
-        "messages": [{"role": "user", "content": "hello hosted"}],
-        "temperature": 0.4,
-        "max_tokens": 64,
-    }
+    payload = _hosted_chat_payload(agent)
     response = client.post(
         "/v1/chat/completions", headers={"Authorization": f"Bearer {token}"}, json=payload,
     )
@@ -153,14 +163,33 @@ def test_chat_completions_routes_hosted_agent_through_its_llm(
     assert captured["json"]["temperature"] == 0.4
     assert captured["json"]["max_tokens"] == 64
 
+
+def test_chat_completions_streams_hosted_agent_through_its_llm(
+    client, admin_headers, monkeypatch,
+):
+    token = _rotate_key(client, admin_headers)
+    agent = _hosted_passthrough_agent(client, admin_headers)
+    streamed_capture = {}
+
+    def fake_stream(_self, method, url, **kwargs):
+        streamed_capture.update(method=method, url=url, **kwargs)
+        return _FakeStreamResponse()
+
+    monkeypatch.setattr(httpx.AsyncClient, "stream", fake_stream)
+    payload = _hosted_chat_payload(agent, stream=True)
     streamed = client.post(
-        "/v1/chat/completions", headers={"Authorization": f"Bearer {token}"},
-        json={**payload, "stream": True},
+        "/v1/chat/completions", headers={"Authorization": f"Bearer {token}"}, json=payload,
     )
     assert streamed.status_code == 200
     assert "data: [DONE]" in streamed.text and "来自 hosted 的回复" in streamed.text
+    assert streamed_capture["method"] == "POST"
+    assert streamed_capture["url"] == "https://llm.example.com/v1/chat/completions"
+    assert streamed_capture["headers"]["Authorization"] == "Bearer sk-agent-own"
+    assert streamed_capture["json"]["model"] == "my-model"
+    assert streamed_capture["json"]["messages"] == payload["messages"]
     assert streamed_capture["json"]["stream"] is True
     assert streamed_capture["json"]["temperature"] == 0.4
+    assert streamed_capture["json"]["max_tokens"] == 64
 
 
 def test_hosted_llm_upstream_error_is_sanitized(client, admin_headers, monkeypatch):

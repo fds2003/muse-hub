@@ -28,6 +28,7 @@ class AgentCreate(BaseModel):
     capabilities: list[Capability] = Field(default_factory=list, max_length=50)
     muse_cookie: str | None = Field(default=None, max_length=20000)
     muse_proxy_url: str | None = Field(default=None, max_length=512)
+    muse_node: str | None = Field(default=None, max_length=255)
     muse_session_id: str | None = Field(default=None, max_length=128)
     session_mode: SessionMode = "side_chat"
     proactive_target: ProactiveTarget = "dm"
@@ -48,6 +49,7 @@ class AgentUpdate(BaseModel):
     proactive_target: ProactiveTarget | None = None
     proactive_channel_id: int | None = Field(default=None, gt=0)
     muse_session_id: str | None = Field(default=None, max_length=128)
+    muse_node: str | None = Field(default=None, max_length=255)
 
 
 class AgentOut(BaseModel):
@@ -61,11 +63,13 @@ class AgentOut(BaseModel):
     transport: str
     model_id: str | None
     llm_base_url: str | None = None
+    llm_api_key_base_url: str | None = None
     has_llm_api_key: bool = False
     capabilities: list[str]
     status: str
     has_muse_cookie: bool = False
     muse_proxy_url: str | None = None
+    muse_node: str | None = None
     muse_session_id: str | None = None
     session_mode: str = "side_chat"
     proactive_target: str = "dm"
@@ -104,6 +108,7 @@ class AgentMuseCredentials(BaseModel):
 
     muse_cookie: str | None = Field(default=None, max_length=20000)
     muse_proxy_url: str | None = Field(default=None, max_length=512)
+    muse_node: str | None = Field(default=None, max_length=255)
     muse_session_id: str | None = Field(default=None, max_length=128)
     session_mode: SessionMode | None = None
     proactive_target: ProactiveTarget | None = None

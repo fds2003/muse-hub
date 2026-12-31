@@ -22,11 +22,13 @@ export interface AgentOut {
   transport: AgentTransport
   model_id: string | null
   llm_base_url?: string | null
+  llm_api_key_base_url?: string | null
   has_llm_api_key?: boolean
   capabilities: string[]
   status: AgentStatus
   has_muse_cookie: boolean
   muse_proxy_url: string | null
+  muse_node: string | null
   muse_session_id: string | null
   session_mode?: 'side_chat' | 'main' | 'custom'
   proactive_target?: 'dm' | 'general' | 'selected' | 'off'

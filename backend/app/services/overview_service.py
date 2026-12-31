@@ -131,6 +131,25 @@ def get_upcoming_jobs(db: Session) -> list[dict]:
     } for job in jobs]
 
 
+def _shared_proxy_alerts(db: Session) -> list[dict]:
+    """Warn when multiple direct accounts share the default proxy IP (Meta risk control)."""
+    count = db.scalar(
+        select(func.count()).select_from(Agent).where(
+            Agent.transport == "muse_direct",
+            Agent.muse_cookie_enc.is_not(None),
+            func.coalesce(Agent.muse_proxy_url, "") == "",
+        )
+    ) or 0
+    if count < 2:
+        return []
+    return [{
+        "kind": "shared_proxy", "severity": "medium",
+        "title": f"{count} 个 Muse 账号共享同一代理出口",
+        "detail": "未配置独立代理（muse_proxy_url）的账号会走同一 IP，易触发 Meta 风控导致登录失效，建议为每个账号配置独立出口",
+        "agent_id": None, "channel_id": None,
+    }]
+
+
 def _auth_expired_alerts(db: Session) -> list[dict]:
     """Collect agents whose Muse login has expired."""
     agents = db.scalars(select(Agent).where(Agent.status == "auth_expired").limit(20)).all()
@@ -206,7 +225,7 @@ def _stalled_alerts(db: Session) -> list[dict]:
 
 def get_alerts(db: Session) -> list[dict]:
     """Merge every anomaly family with high-severity items first."""
-    alerts = _auth_expired_alerts(db) + _stalled_alerts(db) + _job_error_alerts(db) + _low_quota_alerts(db)
+    alerts = _shared_proxy_alerts(db) + _auth_expired_alerts(db) + _stalled_alerts(db) + _job_error_alerts(db) + _low_quota_alerts(db)
     alerts.sort(key=lambda item: 0 if item["severity"] == "high" else 1)
     return alerts
 

@@ -8,12 +8,14 @@ sandbox mode creates isolated channels/agents/jobs and deletes them in finally.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
 import os
+import shutil
+import socket
 import sys
 import tempfile
 import time
-import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -60,28 +62,90 @@ def _readonly_export(smoke: Smoke) -> str:
     return f"bytes={len(response.content)}"
 
 
-def _local_client(args: argparse.Namespace):
-    db_path = os.path.join(tempfile.gettempdir(), f"muse_smoke_{uuid.uuid4().hex}.db")
-    os.environ.setdefault("ENVIRONMENT", "smoke")
-    os.environ.setdefault("JWT_SECRET", "smoke-jwt-secret-0123456789abcdef")
-    os.environ.setdefault("ADMIN_USERNAME", args.username)
-    os.environ.setdefault("ADMIN_PASSWORD", args.password)
-    os.environ.setdefault("DB_PATH", db_path)
-    os.environ.setdefault("PUBLIC_BASE_URL", "http://testserver")
-    os.environ.setdefault("ENABLE_HOSTED_RUNNER", "false")
-    os.environ.setdefault("ENABLE_MUSE_DIRECT_RUNNER", "false")
-    os.environ.setdefault("ENABLE_SCHEDULER", "false")
+def _local_env_values(args: argparse.Namespace, workdir: Path) -> dict[str, str]:
+    """Force every runtime knob toward an isolated temporary sandbox."""
+    return {
+        "MUSE_ENV_FILE": str(workdir / "absent.env"),
+        "ENVIRONMENT": "smoke",
+        "JWT_SECRET": "smoke-jwt-secret-0123456789abcdef",
+        "ADMIN_USERNAME": args.username,
+        "ADMIN_PASSWORD": args.password,
+        "DB_PATH": str(workdir / "muse-smoke.db"),
+        "PUBLIC_BASE_URL": "http://testserver",
+        "ENABLE_HOSTED_RUNNER": "false",
+        "ENABLE_MUSE_DIRECT_RUNNER": "false",
+        "ENABLE_SCHEDULER": "false",
+        "ENABLE_QUOTA_REFRESH": "false",
+        "WB2API_BASE_URL": "http://127.0.0.1:9/v1",
+        "WB2API_API_KEY": "smoke-fake-upstream-key",
+        "MUSE_DEFAULT_PROXY": "",
+        "APPROVAL_PIN": "",
+        "CORS_ORIGINS": "*",
+        "ENABLE_PASSWORDLESS_LOGIN": "false",
+        "STATIC_DIR": str(workdir / "absent-static"),
+        "NOVNC_DIR": str(workdir / "absent-novnc"),
+    }
+
+
+def _apply_local_env(values: dict[str, str]) -> None:
+    """Overwrite inherited environment and real .env values with sandbox settings."""
+    for key, value in values.items():
+        os.environ[key] = value
+
+
+def _load_local_client():
+    """Import the app only after the isolated environment is in place."""
     from fastapi.testclient import TestClient
 
     from app.main import app
 
-    return TestClient(app), db_path
+    return TestClient(app)
+
+
+def _cleanup_workdir(workdir: Path) -> None:
+    """Dispose SQLite connections, then remove the temporary smoke directory."""
+    try:
+        from app.core.db import engine
+
+        engine.dispose()
+    except Exception:  # noqa: BLE001 - cleanup must never mask smoke results
+        pass
+    for _ in range(5):
+        shutil.rmtree(workdir, ignore_errors=True)
+        if not workdir.exists():
+            return
+        time.sleep(0.2)
+
+
+def _local_client(args: argparse.Namespace):
+    workdir = Path(tempfile.mkdtemp(prefix="muse_smoke_"))
+    _apply_local_env(_local_env_values(args, workdir))
+    return _load_local_client(), workdir
 
 
 def _remote_client(args: argparse.Namespace):
     import httpx
 
-    return httpx.Client(base_url=args.base_url.rstrip("/"), timeout=args.timeout), None
+    return httpx.Client(base_url=args.base_url.rstrip("/"), timeout=args.timeout)
+
+
+@contextlib.contextmanager
+def _local_network_guard():
+    """Reject non-loopback sockets while running locally mocked scenarios."""
+    original = socket.socket.connect
+
+    def guarded(self, address):
+        if isinstance(address, tuple) and address:
+            host = str(address[0])
+            if host not in ("127.0.0.1", "::1", "localhost"):
+                raise OSError(f"external network blocked in local smoke: {host}")
+        return original(self, address)
+
+    socket.socket.connect = guarded
+    try:
+        yield
+    finally:
+        socket.socket.connect = original
 
 
 def _checks(smoke: Smoke):
@@ -131,6 +195,21 @@ def _readonly_checks(smoke: Smoke):
     return table
 
 
+def _execute_table(args: argparse.Namespace, client, smoke: Smoke) -> None:
+    """Run health/login and the selected scenario table."""
+    with client:
+        health = client.get("/api/health")
+        require(health.status_code == 200, f"health returned {health.status_code}")
+        smoke.login()
+        table = _checks(smoke)
+        if args.mode == "readonly":
+            table = _readonly_checks(smoke)
+        for name, function in table:
+            smoke.run(name, lambda fn=function: fn(smoke))
+        if args.mode == "sandbox":
+            smoke.cleanup()
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the table, always cleaning sandbox data, and return an exit code."""
     parser = argparse.ArgumentParser(description="Muse Hub full 18-scenario smoke")
@@ -141,32 +220,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--local", action="store_true", help="use an isolated TestClient database")
     parser.add_argument("--timeout", type=float, default=20.0)
     args = parser.parse_args(argv)
+    if args.mode == "sandbox" and not args.local:
+        parser.error("sandbox mode requires --local for an isolated temporary database")
     if not args.password:
         args.password = getpass.getpass("admin password: ")
-    local = args.local or args.base_url.startswith(("http://127.0.0.1", "http://localhost"))
-    client, db_path = _local_client(args) if local else _remote_client(args)
-    smoke = Smoke(client, local, args.username, args.password)
+    workdir: Path | None = None
     started = time.perf_counter()
     try:
-        with client:
-            health = client.get("/api/health")
-            require(health.status_code == 200, f"health returned {health.status_code}")
-            smoke.login()
-            table = _checks(smoke)
-            if args.mode == "readonly":
-                table = _readonly_checks(smoke)
-            for name, function in table:
-                smoke.run(name, lambda fn=function: fn(smoke))
-            if args.mode == "sandbox":
-                smoke.cleanup()
+        if args.local:
+            workdir = Path(tempfile.mkdtemp(prefix="muse_smoke_"))
+            _apply_local_env(_local_env_values(args, workdir))
+            client = _load_local_client()
+        else:
+            client = _remote_client(args)
+        smoke = Smoke(client, args.local, args.username, args.password, strict=args.mode == "sandbox")
+        guard = _local_network_guard() if args.local else contextlib.nullcontext()
+        with guard:
+            _execute_table(args, client, smoke)
     finally:
-        if db_path:
-            for suffix in ("", "-wal", "-shm"):
-                try:
-                    os.remove(db_path + suffix)
-                except OSError:
-                    pass
-    print(f"mode={args.mode} local={local} total={(time.perf_counter() - started):.1f}s")
+        if workdir is not None:
+            _cleanup_workdir(workdir)
+    print(f"mode={args.mode} local={args.local} total={(time.perf_counter() - started):.1f}s")
     return smoke.summary()
 
 

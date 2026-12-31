@@ -469,7 +469,8 @@ def test_websocket_subscribe_receives_message_event(client, admin_headers, agent
     with client.websocket_connect(f"/api/ws?token={token}") as websocket:
         websocket.send_json({"type": "subscribe", "channel_id": channel["id"]})
         ack = websocket.receive_json()
-        assert ack == {"type": "ack", "action": "subscribe", "channel_id": channel["id"]}
+        assert ack["type"] == "ack" and ack["action"] == "subscribe"
+        assert ack["channel_id"] == channel["id"] and ack["conn_id"]
         response = _post_message(client, admin_headers, channel["id"], f"@{agent['handle']} 实时")
         assert response.status_code == 201
         event = websocket.receive_json()

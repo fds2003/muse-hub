@@ -1,5 +1,8 @@
 services:
   muse-hub:
+    # Stable install default is the last verified published image (1.1.17).
+    # Keep it pinned; only bump after docker-publish.yml verifies the candidate for VERSION
+    # and publishes that same immutable digest.
     image: ghcr.io/mengv0320/muse-hub:${MUSE_HUB_TAG:-1.1.17}
     build:
       context: ..

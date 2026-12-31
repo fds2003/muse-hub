@@ -1,6 +1,6 @@
 <script setup lang="ts">import { t as i18nText } from '@/i18n'
 
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { confirmDialog } from '@/composables/useConfirm'
 import { useAuthStore } from '@/stores/auth'
 import { useWsStore } from '@/stores/ws'
@@ -47,6 +47,13 @@ const mobileChatDetailOpen = ref(false)
 const mobileMoreOpen = ref(false)
 const paletteOpen = ref(false)
 const rightTab = ref<RightDrawerTab>('tasks')
+watch(
+  [drawerOpen, rightTab, () => store.activeChannelId],
+  ([open, tab, channelId]) => {
+    if (open && tab === 'ctx' && channelId) void store.loadContext(channelId)
+  },
+  { immediate: true },
+)
 const chatStageRef = ref<InstanceType<typeof ChatStage> | null>(null)
 const isMobileLayer = useMobileLayer()
 // 手机端「列表 → 详情」也是一层：系统返回/Escape 只退回列表，不退出页面。
@@ -134,6 +141,11 @@ onMounted(async () => {
 onUnmounted(() => store.teardownRealtime())
 
 function openCreateAgent() { editingAgent.value = null; addAgentOpen.value = true }
+
+function onToastAction(action: { kind: 'open-agent-setup' | 'open-settings' }) {
+  if (action.kind === 'open-agent-setup') openCreateAgent()
+  else if (action.kind === 'open-settings') settingsOpen.value = true
+}
 function openTaskFromMessage(msg: MessageOut) {
   const firstLine = msg.content.trim().split('\n')[0].trim().slice(0, 40)
   taskDraft.value = {
@@ -211,7 +223,7 @@ async function onLogout() { if (await confirmDialog(i18nText("layout.0027"))) on
         </div>
         <ChatStage ref="chatStageRef" :class="mobileChatDetailOpen ? '' : 'max-md:hidden'" :channel="store.activeChannel" :messages="store.messages" :agents="store.agents" :tasks="store.tasks" :interactions="store.interactions" :owner-name="auth.user?.username || 'Owner'" :has-more-messages="store.hasMoreMessages" :loading-older="store.loadingOlderMessages" :loading-messages="store.loadingMessages" @send="actions.onSendMessage" @load-older="store.loadOlderMessages()" @toggle-mute="actions.onToggleMute" @toggle-drawer="drawerOpen = !drawerOpen" @toggle-mobile-nav="mobileChatDetailOpen = false" @back-to-list="mobileChatDetailOpen = false" @open-add-member="channelModalMode = 'members'; channelModalOpen = true" @open-add-agent="openCreateAgent" @go-roles="activeNav = 'roles'" @open-vm-screen="openActiveChannelVm" @create-task-from-message="openTaskFromMessage" @open-create-task="taskDraft = null; taskModalOpen = true" @open-secret="secretModalOpen = true" @stop-generating="actions.onStopGenerating" @clear-channel="actions.onClearChannel" @delete-channel="actions.onDeleteChannel" @choose-option="actions.onChooseOption" @pin-message="actions.onPinMessage" @delete-message="actions.onDeleteMessage" @retry-message="actions.onRetryMessage" @toast="store.pushToast($event.text, $event.tone)" @respond-interaction="actions.onRespondInteraction" @open-cloud="openCredentialCardInCloud" />
         <div v-if="drawerOpen" class="fixed inset-0 bg-black/30 backdrop-blur-[1px] z-30 lg:hidden animate-fade" @click="drawerOpen = false" />
-        <RightDrawer :open="drawerOpen" :loading="store.initialLoading" :active-tab="rightTab" :channel-id="store.activeChannelId" :tasks="store.tasks" :muse-native-tasks="store.museNativeTasks" :muse-native-loading="store.museNativeLoading" :agents="store.agents" :channels="store.channels" :messages="store.messages" :context-bundle="store.contextBundle" @close="drawerOpen = false" @change-tab="rightTab = $event" @create-task="taskDraft = null; taskModalOpen = true" @pin-context="actions.onPinContext" @delete-context="actions.onDeleteContext" @refresh-context="store.activeChannelId && store.loadActiveChannelData(store.activeChannelId)" @toast="store.pushToast($event.text, $event.tone)" @cancel-task="actions.onCancelTask" @reassign-task="actions.onReassignTask" @task-changed="store.activeChannelId && store.loadActiveChannelData(store.activeChannelId)" @refresh-muse-tasks="store.loadMuseNativeTasks()" @control-muse-task="actions.onControlMuseTask" @clear-expired-muse-tasks="actions.onClearExpiredMuseTasks" @preview-image="chatStageRef?.openLightbox($event)" @jump-message="chatStageRef?.jumpToMessage($event); if (drawerOpen) drawerOpen = false" />
+        <RightDrawer :open="drawerOpen" :loading="store.initialLoading" :active-tab="rightTab" :channel-id="store.activeChannelId" :tasks="store.tasks" :muse-native-tasks="store.museNativeTasks" :muse-native-loading="store.museNativeLoading" :agents="store.agents" :channels="store.channels" :messages="store.messages" :context-bundle="store.contextBundle" @close="drawerOpen = false" @change-tab="rightTab = $event" @create-task="taskDraft = null; taskModalOpen = true" @pin-context="actions.onPinContext" @delete-context="actions.onDeleteContext" @refresh-context="store.activeChannelId && store.loadContext(store.activeChannelId)" @toast="store.pushToast($event.text, $event.tone)" @cancel-task="actions.onCancelTask" @reassign-task="actions.onReassignTask" @task-changed="store.activeChannelId && store.loadActiveChannelData(store.activeChannelId)" @refresh-muse-tasks="store.loadMuseNativeTasks()" @control-muse-task="actions.onControlMuseTask" @clear-expired-muse-tasks="actions.onClearExpiredMuseTasks" @preview-image="chatStageRef?.openLightbox($event)" @jump-message="chatStageRef?.jumpToMessage($event); if (drawerOpen) drawerOpen = false" />
       </template>
 
       <OverviewView v-else-if="activeNav === 'overview'" ref="overviewRef" :agents="store.agents" :channels="store.channels" @toast="store.pushToast($event.text, $event.tone)" @open-chat="jumpChannelAndSwitch" @open-dm="openDmAndSwitch" @open-vm="vmScreenAgent = $event" @open-cloud-login="openCloudBrowser($event, 'login')" @open-channel-task="openChannelTask" @open-approvals="selectNav('approvals')" @open-add-agent="openCreateAgent" @refreshed="store.refreshAll()" />
@@ -236,6 +248,6 @@ async function onLogout() { if (await confirmDialog(i18nText("layout.0027"))) on
     <CreateTaskModal v-if="taskModalMounted" :open="taskModalOpen" :channel="store.activeChannel" :agents="store.agents" :initial-draft="taskDraft" @close="closeTaskModal" @created="onTaskCreated" />
 
     <CommandPalette v-if="paletteMounted" :open="paletteOpen" :listen-global="false" :channels="store.channels" :agents="store.agents" @close="paletteOpen = false" @request-toggle="paletteOpen = !paletteOpen" @select-channel="jumpChannelAndSwitch" @open-dm="openDmAndSwitch" @open-vm="vmScreenAgent = $event" @open-soul="workspaceFilesAgent = $event" @action="onPaletteAction" />
-    <ToastStack :toasts="store.toasts" />
+    <ToastStack :toasts="store.toasts" @action="onToastAction" />
   </div>
 </template>
